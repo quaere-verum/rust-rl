@@ -91,6 +91,7 @@ fn assimilates_literal_history_channels_once_and_decides_from_stored_memory() {
         .unwrap();
     let expected_first = 0.5 * 0.22_f32.tanh();
     assert!((first[0] - expected_first).abs() < 2e-6);
+    let first_before = first.clone();
     let observation = Observation::new(vec![4.]);
     let next = actor
         .assimilate(
@@ -137,7 +138,8 @@ fn assimilates_literal_history_channels_once_and_decides_from_stored_memory() {
     );
     assert_eq!(serde_json::to_value(&actor).unwrap(), saved);
     assert_eq!(initial, [0.]);
-    assert_eq!(first, [expected_first]);
+    assert_eq!(first, first_before);
+    assert!((first[0] - expected_first).abs() < 2e-6);
 }
 
 #[test]

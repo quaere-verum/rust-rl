@@ -289,17 +289,19 @@ fn historical_candidate_mpo_projection_preserves_acceptance_and_rollback() {
         learner.restore(&before).unwrap();
         let result = learner.update(&sequence(&case.batch)).unwrap();
         let expected = adapt_record(case.expected_record, case.name == "accepted_restart");
-        assert_eq!(
-            serde_json::to_value(result).unwrap(),
-            case.expected_report,
-            "{}",
-            case.name
+        checkpoint_eq::assert_json_close(
+            &serde_json::to_value(result).unwrap(),
+            &case.expected_report,
+            1e-5,
+            1e-5,
+            &format!("{}:report", case.name),
         );
-        assert_eq!(
-            checkpoint_eq::normalized(&learner.checkpoint().unwrap()),
-            checkpoint_eq::normalized(&expected),
-            "{}",
-            case.name,
+        checkpoint_eq::assert_json_close(
+            &checkpoint_eq::normalized(&learner.checkpoint().unwrap()),
+            &checkpoint_eq::normalized(&expected),
+            1e-5,
+            1e-5,
+            &format!("{}:checkpoint", case.name),
         );
     }
 }

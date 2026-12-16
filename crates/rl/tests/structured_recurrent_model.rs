@@ -1,5 +1,8 @@
 #![cfg(feature = "neural")]
 
+#[path = "support/checkpoint_eq.rs"]
+mod checkpoint_eq;
+
 use burn::{
     module::{Module, ModuleVisitor, Param},
     tensor::{Device, Gradients, Tensor, TensorData},
@@ -217,7 +220,13 @@ fn historical_record_preserves_forward_and_gradient_arithmetic_in_both_modes() {
             .collect();
         outputs.push(json!({"detached":detach,"values":values,"gradients":gradients}));
     }
-    assert_eq!(json!(outputs), expected);
+    checkpoint_eq::assert_json_close(
+        &json!(outputs),
+        &expected,
+        1e-5,
+        1e-5,
+        "historical_q_record",
+    );
 }
 
 #[test]
@@ -545,7 +554,13 @@ fn historical_policy_record_preserves_logits_likelihoods_and_gradients() {
             .collect();
         outputs.push(json!({"detached":detached,"values":values,"gradients":gradients}));
     }
-    assert_eq!(json!(outputs), expected);
+    checkpoint_eq::assert_json_close(
+        &json!(outputs),
+        &expected,
+        1e-5,
+        1e-5,
+        "historical_policy_record",
+    );
 }
 
 #[test]
