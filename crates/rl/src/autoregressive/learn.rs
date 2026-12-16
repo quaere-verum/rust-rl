@@ -107,9 +107,16 @@ pub struct Stats {
 
 use crate::{
     core::checkpoint::{Checkpoint, LearnerRecord},
-    nn::{matrix, to_vec, vector},
+    nn::{matrix_on_device, to_vec, vector},
 };
-use burn::tensor::{Int, Tensor, TensorData, activation::softmax};
+use burn::tensor::{Device, Int, Tensor, TensorData, activation::softmax};
+use std::{
+    borrow::Cow,
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 const ALGORITHM: &str = "autoregressive-actor-critic/v1";
 const BLOCK: usize = 32;
 
@@ -299,14 +306,20 @@ struct Encoded {
     global: Tensor<2>,
     entities: Tensor<2>,
     value: Tensor<1>,
-    slots: Vec<std::collections::BTreeMap<u64, i32>>,
+    slots: Vec<Vec<(u64, i32)>>,
 }
-fn indices(v: Vec<i32>) -> Tensor<1, Int> {
+fn infer_device() -> Device {
+    Device::flex()
+}
+fn vec_on(values: &[f32], dev: &Device) -> Tensor<1> {
+    Tensor::from_data(values, dev)
+}
+fn indices_on(v: Vec<i32>, dev: &Device) -> Tensor<1, Int> {
     let n = v.len();
-    Tensor::from_data(TensorData::new(v, [n]), &crate::nn::device())
+    Tensor::from_data(TensorData::new(v, [n]), dev)
 }
-fn filled(rows: usize, cols: usize, v: f32) -> Tensor<2> {
-    matrix(vec![v; rows * cols], rows, cols)
+fn filled_on(rows: usize, cols: usize, v: f32, dev: &Device) -> Tensor<2> {
+    matrix_on_device(vec![v; rows * cols], rows, cols, dev)
 }
 impl Model {
     pub fn new(schema: Schema, network: Network, seed: u64) -> Result<Self> {
@@ -378,8 +391,14 @@ impl Model {
             "malformed network or optimizer checkpoint",
         )
     }
-    fn encode(&self, states: &[&State], l: &Layout, w: &Tensor<1>) -> Result<Encoded> {
-        let mut encoded = self.encode_once(states, l, w)?;
+    fn encode(
+        &self,
+        states: &[&State],
+        l: &Layout,
+        w: &Tensor<1>,
+        trusted: bool,
+    ) -> Result<Encoded> {
+        let mut encoded = self.encode_once(states, l, w, trusted)?;
         if self.separate {
             let actor = Tensor::cat(
                 vec![
@@ -390,12 +409,19 @@ impl Model {
                 0,
             );
             let original = encoded.value;
-            encoded = self.encode_once(states, l, &actor)?;
+            encoded = self.encode_once(states, l, &actor, trusted)?;
             encoded.value = original;
         }
         Ok(encoded)
     }
-    fn encode_once(&self, states: &[&State], l: &Layout, w: &Tensor<1>) -> Result<Encoded> {
+    fn encode_once(
+        &self,
+        states: &[&State],
+        l: &Layout,
+        w: &Tensor<1>,
+        trusted: bool,
+    ) -> Result<Encoded> {
+        let dev = w.device();
         let b = states.len();
         let n = self.network;
         let s = &self.schema;
@@ -416,18 +442,23 @@ impl Model {
         let mut pooling = vec![0.; b * kinds * rows];
         let mut counts = vec![1.; b * (kinds + 1)];
         let mut mask = vec![-1e9; b * rows];
-        let mut slots = vec![];
+        let mut slots = Vec::with_capacity(b);
+        let mut entities = Vec::with_capacity(rows);
+        let mut sizes = vec![0usize; kinds];
         for (lane, state) in states.iter().enumerate() {
-            state.validate(s)?;
-            let mut index = std::collections::BTreeMap::new();
-            let mut entities = state.entities.iter().collect::<Vec<_>>();
+            if !trusted {
+                state.validate(s)?;
+            }
+            entities.clear();
+            entities.extend(state.entities.iter());
             entities.sort_unstable_by_key(|e| e.key);
-            let mut sizes = vec![0usize; kinds];
+            let mut index = Vec::with_capacity(entities.len());
+            sizes.fill(0);
             global.extend_from_slice(&state.global);
             global.push(1.);
             mask[lane * rows] = 0.;
             for (j, e) in entities.iter().enumerate() {
-                index.insert(e.key, (lane * rows + 1 + j) as i32);
+                index.push((e.key, (lane * rows + 1 + j) as i32));
                 let at = (lane * slots_per_lane + j) * stride;
                 data[at..at + s.entity].copy_from_slice(&e.features);
                 data[at + s.entity + e.kind] = 1.;
@@ -449,13 +480,13 @@ impl Model {
             }
             slots.push(index);
         }
-        let x = matrix(global, b, l.global.rows)
+        let x = matrix_on_device(global, b, l.global.rows, &dev)
             .matmul(l.global.get(w))
             .reshape([b, 1, width]);
         let mut all = if rows == 1 {
             x
         } else {
-            let inputs = matrix(data, b * slots_per_lane, stride)
+            let inputs = matrix_on_device(data, b * slots_per_lane, stride, &dev)
                 .matmul(l.inputs.get(w))
                 .reshape([b, slots_per_lane, width]);
             Tensor::cat(vec![x, inputs], 1)
@@ -469,12 +500,15 @@ impl Model {
             let project = |m: Mat| all.clone().matmul(m.get(w)).reshape([b, rows, m.cols]);
             let logits =
                 project(q).matmul(project(k).swap_dims(1, 2)) / (n.attention as f32).sqrt();
-            let probs = softmax(logits + matrix(mask, b, rows).reshape([b, 1, rows]), 2);
+            let probs = softmax(
+                logits + matrix_on_device(mask, b, rows, &dev).reshape([b, 1, rows]),
+                2,
+            );
             let update = probs.matmul(project(v)).reshape([b * rows, width]);
             all = (all + update).tanh();
         }
         let entities = all.clone().reshape([b, rows, width]);
-        let pool = matrix(pooling, b * kinds, rows)
+        let pool = matrix_on_device(pooling, b * kinds, rows, &dev)
             .reshape([b, kinds, rows])
             .matmul(entities.clone())
             .reshape([b, kinds * width]);
@@ -482,18 +516,18 @@ impl Model {
             vec![
                 entities.narrow(1, 0, 1).reshape([b, width]),
                 pool,
-                matrix(counts, b, kinds + 1),
+                matrix_on_device(counts, b, kinds + 1, &dev),
             ],
             1,
         )
         .matmul(l.fusion.get(w))
         .tanh();
-        let value = Tensor::cat(vec![context.clone(), filled(b, 1, 1.)], 1)
+        let value = Tensor::cat(vec![context.clone(), filled_on(b, 1, 1., &dev)], 1)
             .matmul(l.critic.get(w))
             .reshape([b]);
         Ok(Encoded {
             global: context,
-            entities: Tensor::cat(vec![all, filled(1, width, 0.)], 0),
+            entities: Tensor::cat(vec![all, filled_on(1, width, 0., &dev)], 0),
             value,
             slots,
         })
@@ -505,7 +539,12 @@ impl Model {
             "network parameter mismatch",
         )?;
         Ok(self
-            .encode(&[state], &layout, &vector(&self.params))?
+            .encode(
+                &[state],
+                &layout,
+                &vec_on(&self.params, &infer_device()),
+                false,
+            )?
             .value
             .into_scalar::<f32>() as f64)
     }
@@ -533,34 +572,12 @@ impl Checkpoint for Model {
     }
 }
 
-struct Recorded<'a>(&'a Trace);
-impl Provider for Recorded<'_> {
-    fn schema(&self) -> Schema {
-        self.0.schema.clone()
-    }
-    fn revision(&self) -> u64 {
-        self.0.revision
-    }
-    fn next(&self, prefix: &[Token]) -> Result<Support> {
-        if prefix.len() > self.0.choices.len()
-            || prefix
-                .iter()
-                .zip(&self.0.choices)
-                .any(|(t, c)| c.candidates[c.chosen].token != *t)
-        {
-            return Err(Error::Action("prefix absent from recorded path".into()));
-        }
-        Ok(self
-            .0
-            .choices
-            .get(prefix.len())
-            .map_or(Support::Complete, |c| Support::More(c.candidates.clone())))
-    }
-}
 enum Selection<'a> {
     Greedy,
     Draw(&'a mut [u64]),
     Force(&'a [Vec<Token>], bool),
+    /// Borrow recorded traces directly without cloning states or candidate vectors.
+    Recorded(&'a [&'a Trace], bool),
 }
 impl Model {
     /// One decision per independent lane. At each depth only active candidates
@@ -571,29 +588,45 @@ impl Model {
         providers: &[&dyn Provider],
         mut selection: Selection<'_>,
         w: &Tensor<1>,
+        trusted: bool,
+        store_trace: bool,
     ) -> Result<Forward> {
+        let dev = w.device();
         let b = states.len();
-        ensure(
-            b == providers.len() && providers.iter().all(|p| p.schema() == self.schema),
-            "lane count or schema mismatch",
-        )?;
+        if !matches!(selection, Selection::Recorded(..)) {
+            ensure(
+                b == providers.len() && providers.iter().all(|p| p.schema() == self.schema),
+                "lane count or schema mismatch",
+            )?;
+        }
         let l = self.layout()?;
         ensure(
             l.counts.total == self.params.len(),
             "network parameter mismatch",
         )?;
-        let encoded = self.encode(states, &l, w)?;
+        let encoded = self.encode(states, &l, w, trusted)?;
         let values = to_vec(encoded.value.clone())?;
-        let mut traces = providers
-            .iter()
-            .enumerate()
-            .map(|(i, p)| Trace {
-                schema: self.schema.clone(),
-                revision: p.revision(),
-                state: states[i].clone(),
-                choices: vec![],
-                log_prob: 0.,
-                value: values[i] as f64,
+        let mut traces = (0..b)
+            .map(|i| {
+                let revision = match &selection {
+                    Selection::Recorded(recs, _) => recs[i].revision,
+                    _ => providers[i].revision(),
+                };
+                Trace {
+                    schema: self.schema.clone(),
+                    revision,
+                    state: if store_trace {
+                        states[i].clone()
+                    } else {
+                        State {
+                            global: vec![],
+                            entities: vec![],
+                        }
+                    },
+                    choices: vec![],
+                    log_prob: 0.,
+                    value: values[i] as f64,
+                }
             })
             .collect::<Vec<_>>();
         let mut stages = vec![];
@@ -602,45 +635,84 @@ impl Model {
         let mut alive = vec![true; b];
         let mut hidden = encoded.global.clone();
         let stride = self.schema.candidate + self.schema.heads;
+        let null_entity = (encoded.entities.dims()[0] - 1) as i32;
         for depth in 0..=self.schema.max_len {
-            let mut supports = vec![vec![]; b];
+            let mut supports: Vec<Cow<'_, [Candidate]>> = vec![Cow::Borrowed(&[]); b];
             let mut owners = vec![];
             let mut pointers = vec![];
             let mut heads = vec![0; b];
             let mut features = vec![];
-            for (i, p) in providers.iter().enumerate() {
-                if !alive[i] {
-                    continue;
-                }
-                match p.next(&paths[i])? {
-                    Support::Complete => {
-                        ensure(depth > 0, "empty completed action")?;
-                        if let Selection::Force(given, _) = &selection {
-                            ensure(
-                                given[i].len() == depth,
-                                "unexpected suffix on complete path",
-                            )?
-                        }
-                        alive[i] = false;
+            if let Selection::Recorded(recs, _) = &selection {
+                for (i, rec) in recs.iter().enumerate() {
+                    if !alive[i] {
+                        continue;
                     }
-                    Support::Terminal => return Err(Error::Action(format!("terminal lane {i}"))),
-                    Support::More(mut candidates) => {
-                        ensure(depth < self.schema.max_len, "action exceeded schema bound")?;
-                        check_support(&self.schema, states[i], &candidates)?;
-                        candidates.sort_unstable_by_key(|c| c.token);
-                        heads[i] = i32::from(candidates[0].token.head);
-                        for c in &candidates {
-                            owners.push(i as i32);
-                            pointers.push(match c.token.value {
-                                Value::Entity(k) => encoded.slots[i][&k],
-                                _ => (encoded.entities.dims()[0] - 1) as i32,
-                            });
-                            features.extend_from_slice(&c.features);
-                            let start = features.len();
-                            features.resize(start + self.schema.heads, 0.);
-                            features[start + c.token.head as usize] = 1.;
+                    let Some(choice) = rec.choices.get(depth) else {
+                        alive[i] = false;
+                        continue;
+                    };
+                    let candidates = choice.candidates.as_slice();
+                    heads[i] = i32::from(candidates[0].token.head);
+                    for c in candidates {
+                        owners.push(i as i32);
+                        pointers.push(match c.token.value {
+                            Value::Entity(k) => {
+                                let idx = encoded.slots[i]
+                                    .binary_search_by_key(&k, |&(id, _)| id)
+                                    .map_err(|_| Error::Action("missing entity".into()))?;
+                                encoded.slots[i][idx].1
+                            }
+                            _ => null_entity,
+                        });
+                        features.extend_from_slice(&c.features);
+                        let start = features.len();
+                        features.resize(start + self.schema.heads, 0.);
+                        features[start + c.token.head as usize] = 1.;
+                    }
+                    supports[i] = Cow::Borrowed(candidates);
+                }
+            } else {
+                for (i, p) in providers.iter().enumerate() {
+                    if !alive[i] {
+                        continue;
+                    }
+                    match p.next(&paths[i])? {
+                        Support::Complete => {
+                            ensure(depth > 0, "empty completed action")?;
+                            if let Selection::Force(given, _) = &selection {
+                                ensure(
+                                    given[i].len() == depth,
+                                    "unexpected suffix on complete path",
+                                )?
+                            }
+                            alive[i] = false;
                         }
-                        supports[i] = candidates;
+                        Support::Terminal => {
+                            return Err(Error::Action(format!("terminal lane {i}")));
+                        }
+                        Support::More(mut candidates) => {
+                            ensure(depth < self.schema.max_len, "action exceeded schema bound")?;
+                            check_support(&self.schema, states[i], &candidates)?;
+                            candidates.sort_unstable_by_key(|c| c.token);
+                            heads[i] = i32::from(candidates[0].token.head);
+                            for c in &candidates {
+                                owners.push(i as i32);
+                                pointers.push(match c.token.value {
+                                    Value::Entity(k) => {
+                                        let idx = encoded.slots[i]
+                                            .binary_search_by_key(&k, |&(id, _)| id)
+                                            .map_err(|_| Error::Action("missing entity".into()))?;
+                                        encoded.slots[i][idx].1
+                                    }
+                                    _ => null_entity,
+                                });
+                                features.extend_from_slice(&c.features);
+                                let start = features.len();
+                                features.resize(start + self.schema.heads, 0.);
+                                features[start + c.token.head as usize] = 1.;
+                            }
+                            supports[i] = Cow::Owned(candidates);
+                        }
                     }
                 }
             }
@@ -650,8 +722,11 @@ impl Model {
             }
             let inputs = Tensor::cat(
                 vec![
-                    matrix(features, total, stride),
-                    encoded.entities.clone().select(0, indices(pointers)),
+                    matrix_on_device(features, total, stride, &dev),
+                    encoded
+                        .entities
+                        .clone()
+                        .select(0, indices_on(pointers, &dev)),
                 ],
                 1,
             );
@@ -667,24 +742,25 @@ impl Model {
                     })
                     .collect()
             };
-            let mut query = (hidden.clone() + l.query.get(w).select(0, indices(heads))).tanh();
+            let mut query =
+                (hidden.clone() + l.query.get(w).select(0, indices_on(heads, &dev))).tanh();
             if residual_rows.iter().any(|&r| (r as usize) < priors.len()) {
                 let scales = Tensor::cat(
                     vec![
                         l.residual_heads.get(w) * gain,
-                        filled(1, self.network.head, 1.),
+                        filled_on(1, self.network.head, 1., &dev),
                     ],
                     0,
                 );
-                query = query * scales.select(0, indices(residual_rows.clone()));
+                query = query * scales.select(0, indices_on(residual_rows.clone(), &dev));
             }
-            let instances = indices(owners);
+            let instances = indices_on(owners, &dev);
             let query = query.select(0, instances.clone());
             let scores = (query * keys.clone()).sum_dim(1).reshape([total])
                 / (self.network.head as f32).sqrt();
             let scores = if self.context.is_some() || self.direct.is_some() {
-                let prefix =
-                    Tensor::cat(vec![hidden.clone(), filled(b, 1, 1.)], 1).select(0, instances);
+                let prefix = Tensor::cat(vec![hidden.clone(), filled_on(b, 1, 1., &dev)], 1)
+                    .select(0, instances);
                 let mut out = scores;
                 for (cfg, mat, replace) in [
                     (&self.direct, l.direct, true),
@@ -693,7 +769,7 @@ impl Model {
                     if let Some(p) = cfg {
                         let mask = supports
                             .iter()
-                            .flatten()
+                            .flat_map(|s| s.iter())
                             .map(|c| {
                                 if p.heads.contains(&c.token.head) {
                                     1.
@@ -712,7 +788,7 @@ impl Model {
                                 .sum_dim(1)
                                 .reshape([total])
                                 * p.gain;
-                            let m = vector(&mask);
+                            let m = vec_on(&mask, &dev);
                             if replace {
                                 out = out * (m.clone() * (-1.) + 1.);
                             }
@@ -742,7 +818,7 @@ impl Model {
                 });
                 let mut probabilities = raw[offset..offset + n]
                     .iter()
-                    .zip(&candidates)
+                    .zip(candidates.iter())
                     .map(|(&x, c)| {
                         // This last, linear term runs on the host alongside the f64
                         // softmax. Its exact derivative is in Objective::accumulate.
@@ -757,7 +833,10 @@ impl Model {
                         x as f64 + c.bias + adjustment
                     })
                     .collect::<Vec<_>>();
-                if matches!(selection, Selection::Force(_, true)) {
+                if matches!(
+                    selection,
+                    Selection::Force(_, true) | Selection::Recorded(_, true)
+                ) {
                     logits[i].push(probabilities.clone());
                 }
                 let mut best = 0;
@@ -804,27 +883,40 @@ impl Model {
                                 Error::Action(format!("illegal {token:?} at prefix {depth}"))
                             })?
                     }
+                    Selection::Recorded(recs, _) => recs[i].choices[depth].chosen,
                 };
-                paths[i].push(candidates[chosen].token);
+                if !matches!(selection, Selection::Recorded(..)) {
+                    paths[i].push(candidates[chosen].token);
+                }
                 selected[i] = (offset + chosen) as i32;
                 offset += n;
                 traces[i].log_prob += probabilities[chosen].ln();
                 traces[i].choices.push(Choice {
-                    candidates,
+                    candidates: if store_trace {
+                        candidates.into_owned()
+                    } else {
+                        vec![]
+                    },
                     chosen,
                     probabilities,
                 });
             }
             hidden = (hidden.matmul(l.recurrence.get(w)) * 0.5
                 + encoded.global.clone()
-                + keys.select(0, indices(selected)))
+                + keys.select(0, indices_on(selected, &dev)))
             .tanh();
         }
-        for (p, t) in providers.iter().zip(&traces) {
-            ensure(
-                t.revision == p.revision() && t.value.is_finite(),
-                "observation changed or nonfinite value",
-            )?;
+        if matches!(selection, Selection::Recorded(..)) {
+            for t in &traces {
+                ensure(t.value.is_finite(), "nonfinite value")?;
+            }
+        } else {
+            for (p, t) in providers.iter().zip(&traces) {
+                ensure(
+                    t.revision == p.revision() && t.value.is_finite(),
+                    "observation changed or nonfinite value",
+                )?;
+            }
         }
         Ok(Forward {
             values: encoded.value,
@@ -854,7 +946,9 @@ impl Model {
                 .map(|p| p as &dyn Provider)
                 .collect::<Vec<_>>(),
             selection,
-            &vector(&self.params),
+            &vec_on(&self.params, &infer_device()),
+            false,
+            true,
         )?;
         rngs.copy_from_slice(&pending);
         Ok(out.traces)
@@ -881,46 +975,67 @@ impl Model {
                 &[state],
                 &[provider],
                 Selection::Force(&[path.to_vec()], false),
-                &vector(&self.params),
+                &vec_on(&self.params, &infer_device()),
+                false,
+                true,
             )?
             .traces
             .remove(0))
     }
-    fn replay(&self, traces: &[&Trace], w: &Tensor<1>) -> Result<Forward> {
-        self.replay_with_scores(traces, w, false)
+    fn replay(
+        &self,
+        traces: &[&Trace],
+        w: &Tensor<1>,
+        trusted: bool,
+        store_trace: bool,
+    ) -> Result<Forward> {
+        self.replay_with_scores(traces, w, false, trusted, store_trace)
     }
     fn replay_with_scores(
         &self,
         traces: &[&Trace],
         w: &Tensor<1>,
         capture: bool,
+        trusted: bool,
+        store_trace: bool,
     ) -> Result<Forward> {
-        for t in traces {
-            t.check()?;
+        if !trusted {
+            for t in traces {
+                t.check()?;
+            }
         }
-        let records = traces.iter().map(|&t| Recorded(t)).collect::<Vec<_>>();
+        ensure(
+            traces.iter().all(|t| t.schema == self.schema),
+            "lane count or schema mismatch",
+        )?;
         self.forward(
             &traces.iter().map(|t| &t.state).collect::<Vec<_>>(),
-            &records
-                .iter()
-                .map(|r| r as &dyn Provider)
-                .collect::<Vec<_>>(),
-            Selection::Force(
-                &traces.iter().map(|t| t.tokens()).collect::<Vec<_>>(),
-                capture,
-            ),
+            &[],
+            Selection::Recorded(traces, capture),
             w,
+            trusted,
+            store_trace,
         )
     }
     pub fn evaluate(&self, trace: &Trace) -> Result<Trace> {
         Ok(self
-            .replay(&[trace], &vector(&self.params))?
+            .replay(
+                &[trace],
+                &vec_on(&self.params, &infer_device()),
+                false,
+                true,
+            )?
             .traces
             .remove(0))
     }
     pub fn evaluate_batch(&self, traces: &[Trace]) -> Result<Vec<Trace>> {
         Ok(self
-            .replay(&traces.iter().collect::<Vec<_>>(), &vector(&self.params))?
+            .replay(
+                &traces.iter().collect::<Vec<_>>(),
+                &vec_on(&self.params, &infer_device()),
+                false,
+                true,
+            )?
             .traces)
     }
 }
@@ -950,8 +1065,7 @@ struct Objective {
     stats: Stats,
     grads: Vec<f64>,
     shared_critic: Vec<f64>,
-    target_variation: Moments,
-    residual_variation: Moments,
+    value_samples: Vec<(f64, f64)>,
     by_head: std::collections::BTreeMap<u16, HeadStats>,
 }
 #[derive(Default)]
@@ -986,12 +1100,66 @@ pub fn clip_terms(ratio: f64, adv: f64, clip: Option<f64>) -> (f64, f64, bool) {
     )
 }
 impl Objective {
-    fn accumulate(&mut self, model: &Model, rows: &[Row<'_>], opt: Optim) -> Result<()> {
+    fn empty(param_len: usize, shared_len: usize) -> Self {
+        Self {
+            stats: Stats {
+                ratio_min: f64::INFINITY,
+                ..Stats::default()
+            },
+            grads: vec![0.; param_len],
+            shared_critic: vec![0.; shared_len],
+            value_samples: vec![],
+            by_head: Default::default(),
+        }
+    }
+    fn merge(&mut self, other: Self) {
+        self.stats.loss += other.stats.loss;
+        self.stats.nll += other.stats.nll;
+        self.stats.value_error += other.stats.value_error;
+        self.stats.approx_kl += other.stats.approx_kl;
+        self.stats.ratio_min = self.stats.ratio_min.min(other.stats.ratio_min);
+        self.stats.ratio_max = self.stats.ratio_max.max(other.stats.ratio_max);
+        self.stats.clipped += other.stats.clipped;
+        self.stats.suppressed += other.stats.suppressed;
+        for (dst, x) in self.grads.iter_mut().zip(other.grads) {
+            *dst += x;
+        }
+        for (dst, x) in self.shared_critic.iter_mut().zip(other.shared_critic) {
+            *dst += x;
+        }
+        self.value_samples.extend(other.value_samples);
+        for (head, h) in other.by_head {
+            let entry = self.by_head.entry(head).or_insert_with(|| HeadStats {
+                head,
+                ..HeadStats::default()
+            });
+            entry.n += h.n;
+            entry.correct += h.correct;
+            entry.nll += h.nll;
+            entry.entropy += h.entropy;
+            entry.relative_entropy += h.relative_entropy;
+            entry.kl += h.kl;
+            entry.selected_prob += h.selected_prob;
+            entry.score_grad += h.score_grad;
+        }
+    }
+    fn accumulate(
+        &mut self,
+        model: &Model,
+        rows: &[Row<'_>],
+        opt: Optim,
+        trusted: bool,
+    ) -> Result<()> {
         let layout = model.layout()?;
         let (priors, gain) = model.prior_heads();
         let w = vector(&model.params).require_grad();
-        let evaluated = model.replay(&rows.iter().map(|r| r.behavior).collect::<Vec<_>>(), &w)?;
-        let mut dvalues = vec![];
+        let evaluated = model.replay(
+            &rows.iter().map(|r| r.behavior).collect::<Vec<_>>(),
+            &w,
+            trusted,
+            false,
+        )?;
+        let mut dvalues = Vec::with_capacity(rows.len());
         let mut stages = vec![vec![]; evaluated.stages.len()];
         let stats = &mut self.stats;
         for (r, new) in rows.iter().zip(&evaluated.traces) {
@@ -1008,8 +1176,7 @@ impl Objective {
             } else if let Some(target) = &r.target {
                 let (actor, dlog, outside) = clip_terms(ratio, target.advantage, opt.clip);
                 let error = new.value - target.target;
-                self.target_variation.add(target.target);
-                self.residual_variation.add(error);
+                self.value_samples.push((target.target, error));
                 stats.clipped += f64::from(outside);
                 stats.suppressed += f64::from(outside && dlog == 0. && target.advantage != 0.);
                 stats.value_error += error * error;
@@ -1021,14 +1188,15 @@ impl Objective {
             };
             dvalues.push(dvalue as f32);
             for (k, c) in new.choices.iter().enumerate() {
+                let orig = &old.choices[k];
                 let grad = &mut stages[k];
-                if c.candidates.len() == 1
+                if orig.candidates.len() == 1
                     || r.score.and_then(|x| x.1).is_some_and(|depth| depth != k)
                 {
-                    grad.resize(grad.len() + c.candidates.len(), 0.);
+                    grad.resize(grad.len() + orig.candidates.len(), 0.);
                     continue;
                 }
-                let head = c.candidates[0].token.head;
+                let head = orig.candidates[0].token.head;
                 let h = self.by_head.entry(head).or_insert_with(|| HeadStats {
                     head,
                     ..HeadStats::default()
@@ -1047,7 +1215,7 @@ impl Objective {
                 h.relative_entropy += entropy / (p.len() as f64).ln();
                 // At a recorded prefix this is exact conditional KL. Averaging over
                 // recorded prefixes estimates a quantity under the behavior law.
-                h.kl += old.choices[k]
+                h.kl += orig
                     .probabilities
                     .iter()
                     .zip(p)
@@ -1066,7 +1234,7 @@ impl Objective {
                     if let Some(start) = offset_start {
                         for (dst, &x) in self.grads[start..]
                             .iter_mut()
-                            .zip(&c.candidates[j].features)
+                            .zip(&orig.candidates[j].features)
                         {
                             *dst += ds * f64::from(gain) * f64::from(x)
                         }
@@ -1094,7 +1262,7 @@ impl Objective {
         if !self.shared_critic.is_empty() && dvalues.iter().any(|&v| v != 0.) {
             let weights = vector(&model.params).require_grad();
             let states = rows.iter().map(|r| &r.behavior.state).collect::<Vec<_>>();
-            let values = model.encode(&states, &layout, &weights)?.value;
+            let values = model.encode(&states, &layout, &weights, true)?.value;
             let gv = (values * vector(&dvalues)).sum().backward();
             let dw = weights
                 .grad(&gv)
@@ -1113,14 +1281,16 @@ impl Model {
         denominator: usize,
         opt: Optim,
     ) -> Result<(Stats, Vec<f64>)> {
-        let g = self.differentiate_parts(rows, denominator, opt)?;
+        let g = self.differentiate_parts_with(rows, denominator, opt, false, true)?;
         Ok((g.stats, g.total))
     }
-    fn differentiate_parts(
+    fn differentiate_parts_with(
         &self,
         rows: &[Row<'_>],
         denominator: usize,
         opt: Optim,
+        trusted: bool,
+        split_shared: bool,
     ) -> Result<Gradients> {
         self.validate()?;
         opt.validate()?;
@@ -1130,17 +1300,7 @@ impl Model {
         )?;
         let layout = self.layout()?;
         let counts = layout.counts;
-        let mut objective = Objective {
-            stats: Stats {
-                ratio_min: f64::INFINITY,
-                ..Stats::default()
-            },
-            grads: vec![0.; self.params.len()],
-            shared_critic: vec![0.; counts.shared],
-            target_variation: Moments::default(),
-            residual_variation: Moments::default(),
-            by_head: Default::default(),
-        };
+        let shared_len = if split_shared { counts.shared } else { 0 };
         // Keep the historical partition for unmodified models. A larger
         // microbatch amortizes graph construction on short, ragged paths.
         let block_size = if self.priors.is_some() {
@@ -1148,17 +1308,54 @@ impl Model {
         } else {
             BLOCK
         };
-        for block in rows.chunks(block_size) {
-            objective.accumulate(self, block, opt)?;
+        let chunks: Vec<&[Row<'_>]> = rows.chunks(block_size).collect();
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(chunks.len());
+        let mut objective = Objective::empty(self.params.len(), shared_len);
+        if workers > 1 && chunks.len() > 1 {
+            let next = AtomicUsize::new(0);
+            let slots: Vec<Mutex<Option<Result<Objective>>>> =
+                (0..chunks.len()).map(|_| Mutex::new(None)).collect();
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    s.spawn(|| {
+                        loop {
+                            let idx = next.fetch_add(1, Ordering::Relaxed);
+                            if idx >= chunks.len() {
+                                break;
+                            }
+                            let mut part = Objective::empty(self.params.len(), shared_len);
+                            let res = part
+                                .accumulate(self, chunks[idx], opt, trusted)
+                                .map(|()| part);
+                            *slots[idx].lock().expect("chunk lock poisoned") = Some(res);
+                        }
+                    });
+                }
+            });
+            for slot in slots {
+                let part = slot.into_inner().expect("chunk lock poisoned").unwrap()?;
+                objective.merge(part);
+            }
+        } else {
+            for block in chunks {
+                objective.accumulate(self, block, opt, trusted)?;
+            }
         }
         let Objective {
             mut stats,
             mut grads,
             shared_critic,
-            target_variation,
-            residual_variation,
+            value_samples,
             by_head,
         } = objective;
+        let mut target_variation = Moments::default();
+        let mut residual_variation = Moments::default();
+        for (target, error) in value_samples {
+            target_variation.add(target);
+            residual_variation.add(error);
+        }
         for g in &mut grads {
             *g /= denominator as f64
         }
@@ -1173,13 +1370,15 @@ impl Model {
         stats.actor_grad = norm(&grads[counts.total - counts.actor..]);
         stats.critic_grad = norm(&grads[counts.shared..counts.shared + counts.critic]);
         stats.shared_grad = norm(&grads[..counts.shared]);
-        stats.shared_critic_grad = norm(&shared_critic) / denominator as f64;
-        stats.shared_actor_grad = grads
-            .iter()
-            .zip(&shared_critic)
-            .map(|(total, critic)| (total - critic / denominator as f64).powi(2))
-            .sum::<f64>()
-            .sqrt();
+        if !shared_critic.is_empty() {
+            stats.shared_critic_grad = norm(&shared_critic) / denominator as f64;
+            stats.shared_actor_grad = grads
+                .iter()
+                .zip(&shared_critic)
+                .map(|(total, critic)| (total - critic / denominator as f64).powi(2))
+                .sum::<f64>()
+                .sqrt();
+        }
         if target_variation.m2 > 0. {
             stats.explained_variance = Some(1. - residual_variation.m2 / target_variation.m2);
         }

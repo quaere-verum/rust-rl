@@ -714,6 +714,12 @@ fn frozen_episode_minibatches_and_restored_adam() -> Result<()> {
     legacy.ppo(&batch, 1., 0.9, opt)?;
     assert_eq!(m.parameters(), legacy.parameters());
     assert_eq!(m.moments(), legacy.moments());
+    let mut fast = base.clone();
+    let fast_stats = fast.frozen_update(&rollout, &[0, 1], opt, Groups::default())?;
+    assert_eq!(fast.parameters(), legacy.parameters());
+    assert_eq!(fast.moments(), legacy.moments());
+    close(fast_stats.loss, frozen.stats.loss, 1e-12);
+    close(fast_stats.grad_norm, frozen.stats.grad_norm, 1e-12);
     let mut resumed = base.clone();
     resumed.restore(&m.checkpoint()?)?;
     let zero = vec![0.; m.parameters().len()];

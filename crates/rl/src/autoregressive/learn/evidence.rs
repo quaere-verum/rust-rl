@@ -31,6 +31,9 @@ impl<'a> Frozen<'a> {
                         .all(|s| !s.terminated && !s.truncated),
                 "split each lane at reset before PPO",
             )?;
+            for s in episode {
+                s.trace.check()?;
+            }
             raw.push(targets(episode, gamma, lambda)?);
         }
         let count = raw.iter().map(Vec::len).sum::<usize>() as f64;
@@ -255,7 +258,7 @@ impl Model {
         let l = self.layout()?;
         self.validate()?;
         to_vec(
-            self.encode(&[state], &l, &vector(&self.params))?
+            self.encode(&[state], &l, &vec_on(&self.params, &infer_device()), false)?
                 .global
                 .reshape([self.network.head]),
         )
@@ -263,7 +266,13 @@ impl Model {
     /// Exact pre-softmax scores, including fixed candidate biases.
     pub fn logits(&self, t: &Trace) -> Result<Vec<Vec<f64>>> {
         Ok(self
-            .replay_with_scores(&[t], &vector(&self.params), true)?
+            .replay_with_scores(
+                &[t],
+                &vec_on(&self.params, &infer_device()),
+                true,
+                false,
+                false,
+            )?
             .logits
             .remove(0))
     }
@@ -301,11 +310,12 @@ impl Model {
             )?
             .1)
     }
-    pub fn frozen_gradient(
+    fn frozen_gradient_inner(
         &self,
         batch: &Frozen<'_>,
         indices: &[usize],
         optim: Optim,
+        split_shared: bool,
     ) -> Result<Gradients> {
         ensure(
             optim.normalize == batch.normalize,
@@ -329,10 +339,34 @@ impl Model {
                 });
             }
         }
-        let mut g = self.differentiate_parts(&rows, indices.len(), optim)?;
+        let mut g =
+            self.differentiate_parts_with(&rows, indices.len(), optim, true, split_shared)?;
         g.stats.advantage_mean = batch.mean;
         g.stats.advantage_std = batch.std;
         Ok(g)
+    }
+    pub fn frozen_gradient(
+        &self,
+        batch: &Frozen<'_>,
+        indices: &[usize],
+        optim: Optim,
+    ) -> Result<Gradients> {
+        self.frozen_gradient_inner(batch, indices, optim, true)
+    }
+    /// Apply one Adam step over a frozen episode subset, skipping the separate
+    /// shared-encoder value VJP unless `groups.stop_critic` requires it.
+    /// Produces identical weights and Adam moments to `frozen_gradient` + `apply_gradient`.
+    pub fn frozen_update(
+        &mut self,
+        batch: &Frozen<'_>,
+        indices: &[usize],
+        optim: Optim,
+        groups: Groups,
+    ) -> Result<Stats> {
+        let split = groups.stop_critic && !self.separate;
+        let g = self.frozen_gradient_inner(batch, indices, optim, split)?;
+        self.apply_gradient(&g.combined(groups), optim, groups)?;
+        Ok(g.stats)
     }
     /// One Adam step on an already combined descent gradient. Group-specific
     /// clipping is applied *before* momentum updates. Call Gradients::combined
