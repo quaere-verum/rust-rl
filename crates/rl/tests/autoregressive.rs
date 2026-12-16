@@ -403,3 +403,245 @@ fn remapped_dispatch_and_schema_bound() -> Result<()> {
     assert_eq!(rng, 7);
     Ok(())
 }
+
+/// The categorical choice is a duration. At the next poll a *fixed*
+/// stochastic controller changes the option with probability 0.6 when
+/// allowed. Only the duration policy is differentiated.
+struct Interval {
+    prior: [f64; 3],
+}
+impl Default for Interval {
+    fn default() -> Self {
+        Self {
+            prior: [0.2, 0.3, 0.5],
+        }
+    }
+}
+impl Provider for Interval {
+    fn schema(&self) -> Schema {
+        Schema {
+            namespace: "options".into(),
+            heads: 1,
+            max_len: 1,
+            candidate: 3,
+            ..Pick::default().schema()
+        }
+    }
+    fn revision(&self) -> u64 {
+        0
+    }
+    fn next(&self, prefix: &[Token]) -> Result<Support> {
+        match prefix {
+            [] => Ok(Support::More(
+                (0..3)
+                    .map(|i| {
+                        let mut features = vec![0.; 3];
+                        features[i] = 1.;
+                        Candidate {
+                            token: Token {
+                                head: 0,
+                                value: Value::Quantity(i as u32),
+                            },
+                            features,
+                            bias: self.prior[i].ln(),
+                        }
+                    })
+                    .collect(),
+            )),
+            [
+                Token {
+                    head: 0,
+                    value: Value::Quantity(0..=2),
+                },
+            ] => Ok(Support::Complete),
+            _ => Err(rl::Error::Action("invalid option".into())),
+        }
+    }
+}
+fn intervals(m: &Model, p: &Interval, change_pays: bool) -> Result<Vec<Trace>> {
+    let mut state = Pick::default().observe();
+    state.global[0] = if change_pays { 1. } else { -1. };
+    enumerate(p, vec![])?
+        .iter()
+        .map(|path| m.force(&state, p, path))
+        .collect()
+}
+fn expected_payoff(m: &Model, change_pays: bool, poll: usize) -> Result<f64> {
+    let p = intervals(m, &Interval::default(), change_pays)?;
+    let switch: f64 = p
+        .iter()
+        .take(poll + 1)
+        .map(|t| t.log_prob.exp() * 0.6)
+        .sum();
+    Ok(if change_pays { switch } else { 1. - switch })
+}
+#[test]
+fn duration_gradient_matches_exact_mixture_and_vanishes_after_expiry() -> Result<()> {
+    let p = Interval::default();
+    let m = Model::new(p.schema(), Network::default(), 23)?.with_prior_heads(&[0], 3.)?;
+    let opts = Optim {
+        critic: 0.,
+        clip: None,
+        entropy: 0.,
+        normalize: false,
+        ..Default::default()
+    };
+    let mut held_direction = vec![];
+    for poll in [1, 2] {
+        for change_pays in [true, false] {
+            let mut grad = vec![0.; m.parameters().len()];
+            let mut total = 0.;
+            for (x, t) in intervals(&m, &p, change_pays)?.iter().enumerate() {
+                close(t.log_prob.exp(), p.prior[x], 1e-10);
+                let switching = if x <= poll { 0.6 } else { 0. };
+                for (switch, prob) in [(true, switching), (false, 1. - switching)] {
+                    if prob == 0. {
+                        continue;
+                    }
+                    // Future controller decisions are exogenous, with no
+                    // likelihood term. Payoff arrives one tick after the poll.
+                    let reward = f32::from(switch == change_pays);
+                    let mut r = vec![0.; poll];
+                    r.push(reward);
+                    let episode = vec![step(t, Reward::from_primitives(r)?, None)];
+                    let (stats, g) = m.ppo_gradient(&[episode], 1., 1., opts)?;
+                    close(stats.ratio_max, 1., 1e-7);
+                    let mass = t.log_prob.exp() * prob;
+                    total += mass * reward as f64;
+                    for (dst, d) in grad.iter_mut().zip(g) {
+                        *dst -= mass * d
+                    }
+                }
+            }
+            close(total, expected_payoff(&m, change_pays, poll)?, 1e-10);
+            let norm = grad.iter().map(|x| x * x).sum::<f64>().sqrt();
+            if poll == 2 {
+                // Time has passed every expiry. The return is independent of x.
+                assert!(norm < 1e-6);
+            } else {
+                assert!(norm > 0.1);
+                if change_pays {
+                    held_direction = grad.iter().map(|v| v / norm).collect();
+                }
+            }
+            let eps = 0.001;
+            let numeric =
+                (expected_payoff(&perturb(&m, &held_direction, eps)?, change_pays, poll)?
+                    - expected_payoff(&perturb(&m, &held_direction, -eps)?, change_pays, poll)?)
+                    / (2. * eps);
+            let directional = grad.iter().zip(&held_direction).map(|(x, y)| x * y).sum();
+            close(directional, numeric, 1e-4);
+            if poll == 2 {
+                close(numeric, 0., 1e-9)
+            } else {
+                assert_eq!(numeric > 0., change_pays)
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn exact_initial_prior_head_can_overcome_a_rare_choice_bias() -> Result<()> {
+    let p = Interval {
+        prior: [0.9998, 0.0001, 0.0001],
+    };
+    let base = Model::new(p.schema(), Network::default(), 35)?;
+    let mut m = base.clone().with_prior_heads(&[0], 3.)?;
+    assert_eq!(
+        base.parameters(),
+        &m.parameters()[..base.parameters().len()]
+    );
+    assert_eq!(base.counts().shared, m.counts().shared);
+    assert_eq!(base.counts().critic, m.counts().critic);
+    assert_eq!(m.prior_heads(), (&[0][..], 3.));
+    assert!(base.clone().with_prior_heads(&[0, 0], 3.).is_err());
+    assert!(base.clone().with_prior_heads(&[1], 3.).is_err());
+    assert!(base.clone().with_prior_heads(&[0], 0.).is_err());
+    let t = intervals(&m, &p, true)?.remove(2);
+    close(t.log_prob.exp(), 0.0001, 1e-12);
+    let opt = Optim {
+        lr: 0.03,
+        ..Default::default()
+    };
+    let example = vec![t];
+    let (stats, g) = m.nll_gradient(&example)?;
+    let head = &stats.heads[0];
+    assert!(head.prior_grad > 0. && head.score_grad > 0.);
+    close(head.selected_prob, 0.0001, 1e-12);
+    // Initial gradients reach both the conditional option residual and
+    // the unbounded feature offset, even with zero initial scores.
+    assert!(
+        g[base.parameters().len()..][..12]
+            .iter()
+            .any(|d| d.abs() > 1e-5)
+    );
+    assert!(g[g.len() - 1].abs() > 1.);
+    // Test context dependence after the first step, before a supervised
+    // single-label task drives both softmaxes to saturation.
+    m.bc(&example, opt)?;
+    let other = intervals(&m, &p, false)?.remove(2);
+    assert!((m.evaluate(&example[0])?.log_prob - other.log_prob).abs() > 1e-8);
+    for _ in 1..96 {
+        m.bc(&example, opt)?;
+    }
+    let fitted = m.evaluate(&example[0])?;
+    assert!(fitted.log_prob.exp() > 0.9);
+    let mut restored = base.clone().with_prior_heads(&[0], 3.)?;
+    let saved = m.checkpoint()?;
+    restored.restore(&saved)?;
+    assert!(base.clone().restore(&saved).is_err());
+    assert!(base.with_prior_heads(&[0], 2.)?.restore(&saved).is_err());
+    restored.bc(&example, opt)?;
+    m.bc(&example, opt)?;
+    assert_eq!(restored.parameters(), m.parameters());
+    Ok(())
+}
+
+#[test]
+fn statistics_distinguish_shared_actor_and_critic_gradients() -> Result<()> {
+    let m = model(Encoder::Pooled).with_prior_heads(&[2, 0], 2.)?;
+    let p = Pick::default();
+    let mut examples = traces(&m, p)?;
+    examples.extend(traces(&m, Pick { extra: true, ..p })?);
+    let batch = m.evaluate_batch(&examples)?;
+    for (x, y) in examples.iter().zip(&batch) {
+        close(x.log_prob, y.log_prob, 1e-6);
+        close(x.value, y.value, 1e-6);
+    }
+    let episodes = examples
+        .iter()
+        .enumerate()
+        .map(|(j, t)| vec![step(t, Reward::One((j % 3) as f32), None)])
+        .collect::<Vec<_>>();
+    let opts = Optim {
+        normalize: true,
+        ..Default::default()
+    };
+    let (s, g) = m.ppo_gradient(&episodes, 1., 1., opts)?;
+    let (_, actor) = m.ppo_gradient(&episodes, 1., 1., Optim { critic: 0., ..opts })?;
+    let norm = |a: &[f64]| a.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let shared = m.counts().shared;
+    close(s.shared_actor_grad, norm(&actor[..shared]), 1e-6);
+    let critic: Vec<_> = g.iter().zip(&actor).map(|(x, y)| x - y).collect();
+    close(s.shared_critic_grad, norm(&critic[..shared]), 1e-6);
+    close(s.shared_grad, norm(&g[..shared]), 1e-6);
+    close(
+        s.grad_norm.powi(2),
+        s.actor_grad.powi(2) + s.critic_grad.powi(2) + s.shared_grad.powi(2),
+        1e-6,
+    );
+    assert!(s.shared_critic_grad > 0. && s.actor_grad > 0. && s.critic_grad > 0.);
+    assert!(s.advantage_std > 0.);
+    close(
+        s.advantage_mean,
+        1. - examples.iter().map(|x| x.value).sum::<f64>() / 6.,
+        1e-7,
+    );
+    close(
+        s.explained_variance.unwrap(),
+        1. - s.advantage_std.powi(2) * 1.5,
+        1e-6,
+    );
+    Ok(())
+}
