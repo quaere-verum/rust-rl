@@ -18,6 +18,7 @@ The archive contains the recordings and runs offline. [Installation and source b
 
 - Tabular, statistical and neural reinforcement learning, with explicit and learned-model planning.
 - Dense, discrete, structured and graph observations, including conditional action menus.
+- [Autoregressive action sequences](docs/autoregressive.md) with lazy legal arguments, behavioral cloning, PPO and physical-time targets.
 - Independent evaluation, optional benchmark and oracle providers, and configurable diagnostic recording.
 - Checkpoint inspection, historical model inference where supported, conditional return calibration, representation analysis and episode playback.
 

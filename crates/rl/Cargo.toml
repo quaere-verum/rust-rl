@@ -114,3 +114,7 @@ required-features = ["diagnostics", "neural"]
 [[example]]
 name = "diagnostic_gridworld"
 required-features = ["diagnostics"]
+
+[[example]]
+name = "autoregressive"
+required-features = ["neural"]

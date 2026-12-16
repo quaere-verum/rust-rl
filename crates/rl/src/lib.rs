@@ -12,6 +12,7 @@
 
 pub mod algorithms;
 pub mod approx;
+pub mod autoregressive;
 pub mod collect;
 pub mod core;
 pub mod data;
