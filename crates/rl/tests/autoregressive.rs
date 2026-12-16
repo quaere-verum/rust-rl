@@ -645,3 +645,154 @@ fn statistics_distinguish_shared_actor_and_critic_gradients() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn clipping_outside_differs_from_suppressed() {
+    for (ratio, adv, loss, slope) in [
+        (1.4, 1., -1.2, 0.),
+        (1.4, -1., 1.4, 1.4),
+        (0.5, -1., 0.8, 0.),
+        (0.5, 1., -0.5, -0.5),
+    ] {
+        let (actual, g, outside) = clip_terms(ratio, adv, Some(0.2));
+        close(actual, loss, 1e-14);
+        close(g, slope, 1e-14);
+        assert!(outside);
+    }
+}
+#[test]
+fn frozen_episode_minibatches_and_restored_adam() -> Result<()> {
+    let mut m = model(Encoder::Pooled).with_prior_heads(&[0], 3.)?;
+    let paths = traces(&m, Pick::default())?;
+    let batch = vec![
+        vec![
+            step(&paths[1], Reward::One(1.), Some(paths[2].value)),
+            step(&paths[2], Reward::One(0.), None),
+        ],
+        vec![step(&paths[0], Reward::One(0.25), None)],
+    ];
+    let opt = Optim {
+        normalize: true,
+        ..Default::default()
+    };
+    let rollout = Frozen::new(&batch, 1., 0.9, true)?;
+    let frozen = m.frozen_gradient(&rollout, &[0, 1], opt)?;
+    let first = m.frozen_gradient(&rollout, &[0], opt)?;
+    let second = m.frozen_gradient(&rollout, &[1], opt)?;
+    assert_eq!(first.stats.suppressed, 0.);
+    assert!(m.frozen_gradient(&rollout, &[2], opt).is_err());
+    let stop = Groups {
+        stop_critic: true,
+        ..Default::default()
+    };
+    let detached = frozen.combined(stop);
+    let mut actor_reference = vec![0.; m.parameters().len()];
+    for (lane, t) in batch.iter().zip(&rollout.targets) {
+        for (x, y) in lane.iter().zip(t) {
+            let v = m.score_gradient(std::slice::from_ref(&x.trace), &[-y.advantage / 2.])?;
+            for (dst, s) in actor_reference.iter_mut().zip(v) {
+                *dst += s;
+            }
+        }
+    }
+    for i in 0..m.parameters().len() {
+        close(
+            (first.total[i] + second.total[i]) * 0.5,
+            frozen.total[i],
+            1e-6,
+        );
+        close(frozen.total[i], frozen.critic[i] + frozen.actor[i], 1e-12);
+        close(frozen.actor[i], actor_reference[i], 1e-6);
+        if i < m.counts().shared {
+            close(detached[i], frozen.actor[i], 1e-12)
+        }
+    }
+    let base = m.clone();
+    let info = m.apply_gradient(&frozen.total, opt, Groups::default())?;
+    assert!(info.before >= info.after && info.displacement > 0.);
+    let mut legacy = base.clone();
+    legacy.ppo(&batch, 1., 0.9, opt)?;
+    assert_eq!(m.parameters(), legacy.parameters());
+    assert_eq!(m.moments(), legacy.moments());
+    let mut resumed = base.clone();
+    resumed.restore(&m.checkpoint()?)?;
+    let zero = vec![0.; m.parameters().len()];
+    for x in [&mut m, &mut resumed] {
+        let step = x.apply_gradient(&zero, opt, Groups::default())?;
+        assert_eq!(step.before, 0.);
+        assert!(step.displacement > 0.);
+    }
+    assert_eq!(m.parameters(), resumed.parameters());
+    assert_eq!(m.moments(), resumed.moments());
+    let unchanged = m.clone();
+    assert!(
+        m.apply_gradient(&[f64::NAN], opt, Groups::default())
+            .is_err()
+    );
+    assert_eq!(m.parameters(), unchanged.parameters());
+    assert_eq!(m.moments(), unchanged.moments());
+    Ok(())
+}
+#[test]
+fn direct_and_context_gradients_reach_upstream_after_first_step() -> Result<()> {
+    let old = model(Encoder::Pooled).with_prior_heads(&[0], 2.)?;
+    let mut m = old
+        .clone()
+        .with_direct_heads(&[0], 2.)?
+        .with_context_heads(&[2], 1.)?;
+    let t = traces(&m, Pick::default())?.remove(2);
+    assert_eq!(m.evaluate(&t)?.log_prob, old.evaluate(&t)?.log_prob);
+    assert_eq!(m.logits(&t)?[0], vec![0., 0.]);
+    let g = m.head_gradient(&t, 0)?;
+    assert!(g[..m.counts().shared].iter().all(|v| *v == 0.));
+    m.apply_gradient(&g, Optim::default(), Groups::default())?;
+    let after = m.head_gradient(&t, 0)?;
+    assert!(after[..m.counts().shared].iter().any(|v| v.abs() > 1e-6));
+    let g = m.score_gradient(std::slice::from_ref(&t), &[1.])?;
+    let conditional = (0..t.choices.len())
+        .map(|d| m.head_gradient(&t, d))
+        .collect::<Result<Vec<_>>>()?;
+    for (i, &v) in g.iter().enumerate() {
+        close(conditional.iter().map(|x| x[i]).sum(), v, 1e-5)
+    }
+    let expected = g.iter().map(|x| x * x).sum::<f64>();
+    for eps in [0.002, 0.0005] {
+        let j = |h| -> Result<f64> { Ok(perturb(&m, &g, h)?.evaluate(&t)?.log_prob) };
+        close((j(eps)? - j(-eps)?) / (2. * eps), expected, 2e-3);
+    }
+    assert!(m.head_gradient(&t, 1)?.iter().all(|v| *v == 0.));
+    let flat = m
+        .blocks()
+        .into_iter()
+        .flat_map(|(_, range)| range)
+        .collect::<Vec<_>>();
+    assert_eq!(flat, (0..g.len()).collect::<Vec<_>>());
+    Ok(())
+}
+#[test]
+fn independent_critic_preserves_actor_and_respects_block_limits() -> Result<()> {
+    let old = model(Encoder::Pooled);
+    let mut independent = old.clone().with_separate_critic()?;
+    let c = independent.counts();
+    assert_eq!(c.shared, 0);
+    assert_eq!(c.total, old.counts().total + old.counts().shared);
+    let t = traces(&old, Pick::default())?.remove(2);
+    assert_eq!(independent.evaluate(&t)?, t);
+    let b = vec![vec![step(&t, Reward::One(2.), None)]];
+    let f = Frozen::new(&b, 1., 1., false)?;
+    let opt = Optim::default();
+    let g = independent.frozen_gradient(&f, &[0], opt)?;
+    assert!(g.actor[..c.critic].iter().all(|x| *x == 0.));
+    assert!(g.critic[c.critic..].iter().all(|x| *x == 0.));
+    let groups = Groups {
+        critic_lr: Some(0.0005),
+        critic_max_grad: Some(0.01),
+        stop_critic: false,
+    };
+    let info = independent.apply_gradient(&g.critic, opt, groups)?;
+    close(info.after, 0.01, 1e-8);
+    let y = independent.evaluate(&t)?;
+    assert_eq!(t.choices, y.choices);
+    assert_ne!(t.value, y.value);
+    Ok(())
+}

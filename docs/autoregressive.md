@@ -79,3 +79,43 @@ The optional entropy coefficient regularizes conditional distributions at record
 Serialize `Model` or call `checkpoint` to obtain a `LearnerRecord` containing a versioned neural model, feature and action schema, optimizer state and update index. `restore` validates before replacing the destination. Record optimizer hyperparameters, streams, lane and data positions alongside it in the application. To resume between updates preserve incomplete fragments and their frozen behavior traces. A checkpoint at a full collection boundary is simpler.
 
 [Tests](../crates/rl/tests/autoregressive.rs) check the exhaustive leaf law and 2,048 samples, invalid addresses, stale paths, replay after mutation, singleton effects, shuffled rows and candidates, clipping on the complete path, physical discount and truncation, padded-lane gradients, supervised fitting, checkpoint restoration and return improvement. The two-state test traverses every complete variable-length episode. It compares the probability-weighted actor gradient at the behavior point with a finite difference of expected return. Dividing each episode by its own number of decisions fails this comparison.
+
+## Controlled policy experiments
+
+The [update evidence API](../crates/rl/src/autoregressive/learn/evidence.rs) keeps the optimizer and the score calculation available separately. Use `Model::ppo` for the ordinary full batch. For explicit episode minibatches first freeze the behaviour traces, value predictions, GAE and optional standardisation across the *whole rollout*. Here is a single pass in collection order.
+
+```rust
+use rl::{Result, autoregressive::{Frozen, Groups, Model, Optim, Transition}};
+
+fn update(m: &mut Model, episodes: &[Vec<Transition>], opt: Optim) -> Result<()> {
+    let frozen = Frozen::new(episodes, 1., 1., opt.normalize)?;
+    let ids = (0..episodes.len()).collect::<Vec<_>>();
+    let groups = Groups::default();
+    let g = m.frozen_gradient(&frozen, &ids, opt)?;
+    let step = m.apply_gradient(&g.combined(groups), opt, groups)?;
+    println!("loss {} displacement {}", g.stats.loss, step.displacement);
+    Ok(())
+}
+```
+
+`Frozen::raw` stores unstandardised advantages. `Frozen::targets` retains the same value regression targets after optional advantage standardisation with population variance and 1e-8 stabiliser. A minibatch selects complete episodes by index, sums decisions, then divides by the number of selected episodes. At a fixed parameter vector recombine minibatch gradients proportional to their episode counts. For a single-pass policy gradient use one update at the behaviour point with `clip: None` and no reuse. Use `lambda = 1` and terminated episodes for the Monte Carlo advantage with the detached behaviour value baseline. Keep `entropy = 0` for a pure score estimate.
+
+### Sign and clipping
+
+* `Model::score_gradient(traces, weights)` differentiates the **sum** of weighted joint log probabilities at the receiving model. Positive weights give ascent directions. `head_gradient(trace, depth)` differentiates one selected conditional log probability, including the prefix network. Summing these over successive depths gives the joint score. To reproduce a PPO loss gradient supply negative signed advantages times joint ratios and divide by episode count, with zero weights on suppressed rows. In this calculation disable entropy. Forced and singleton choices contribute no direct score.
+* `clip_terms(ratio, advantage, clip)` returns the actor **loss**, its derivative with respect to the joint log probability and an indicator for ratio outside the band. `Stats::clipped` averages the outside indicator. `Stats::suppressed` counts only ratios for which the objective suppresses a nonzero derivative. A bad action that has become too probable can still receive a corrective gradient outside the band. `HeadStats::relative_entropy` averages the conditional entropy divided by log legal count, excluding singletons.
+* All `Gradients` vectors are **descent** loss derivatives before norm clipping. The critic contribution to the shared block is measured by a separate value VJP, and the actor estimate subtracts it from the actual combined VJP. Expect small floating-point cancellation effects. `Groups::stop_critic` drops the shared critic VJP when calling `Gradients::combined`. Adam momentum persists across a switch in groups. Use a fresh experiment or restore a common checkpoint to avoid conflating it with current-gradient effects.
+* `apply_gradient` consumes the already combined descent vector. Default clipping is global. With `critic_max_grad`, clip the critic-owned block separately and put the rest under `Optim::max_grad`. `critic_lr` also acts on critic-owned weights only. Critic-owned means the scalar head on a shared model and the complete value branch after splitting. Scale gradients before updating moments with β₁ = 0.9 and β₂ = 0.999. Increment the shared step number, correct the moments by 1 − β raised to this step, then subtract the learning rate times the corrected first moment divided by the square root of the corrected second moment plus 1e-8. Both moments use f64 and the step is cast to f32 before subtraction. Passing zero gradient still advances the step and decays moments. `StepInfo` reports norms, scale factors and correction denominators. Compare branches from copies of identical parameters, moments and step index. Such displacements generally do not add.
+
+### Representations and readouts
+
+`Model::blocks` gives disjoint parameter ranges for projections of actual steps onto local scores. `with_parameters` returns a copy with the original Adam state for finite differences and diagnostic perturbations. `logits` evaluates the recorded prefixes and returns total scores including prior offsets and candidate biases. `representation` returns the pooled actor context after fusion.
+
+Configure optional controls on a fresh model, in this order.
+
+1. `with_prior_heads` adds the existing calibrated heads. A prior offset uses candidate features and is still present when the head has a direct readout.
+2. `with_direct_heads` replaces selected nonlinear scores with a zero-initialised affine function of the current prefix state per candidate feature. For a one-hot candidate, the logit residual is gain times a row of weights dotted with the concatenation of prefix state and 1. Disjoint one-hot features give independent rows. Reusing the same feature ties parameters, so use this alternative on fixed categorical heads with distinct candidate features. A zero final layer gives exact bias probabilities and blocks the upstream score gradient initially. Pointer heads can keep their existing scorer.
+3. `with_context_heads` adds a zero-initialised bilinear residual between candidate input (including pointer embedding) and the augmented prefix state. The matrix is shared across the selected heads. Any part constant across candidates within one support cancels under normalisation. Both optional matrices preserve token support and joint likelihood semantics. Allocated parameter counts include unused feature columns.
+4. `with_separate_critic` duplicates the encoder with bit-identical initial weights. The original encoder belongs to the critic and the appended copy to the actor. Parameter counts and the backward partition reflect this ownership. The scalar head remains a single regression output.
+
+Default models serialise with the original field set. Checkpoint restore verifies all optional controls before mutating a model. [Regression tests](../crates/rl/tests/autoregressive.rs) check clipping signs, frozen minibatches, gradient sums, finite differences, split-encoder isolation and restored optimizer steps.

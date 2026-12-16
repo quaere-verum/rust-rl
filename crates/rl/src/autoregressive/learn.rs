@@ -1,4 +1,6 @@
 use super::*;
+mod evidence;
+pub use evidence::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum Encoder {
     #[default]
@@ -70,6 +72,7 @@ pub struct HeadStats {
     pub correct: usize,
     pub nll: f64,
     pub entropy: f64,
+    pub relative_entropy: f64,
     pub kl: f64,
     /// Mean probability of the executed token on non-singleton visits.
     pub selected_prob: f64,
@@ -88,6 +91,8 @@ pub struct Stats {
     pub ratio_min: f64,
     pub ratio_max: f64,
     pub clipped: f64,
+    /// Fraction for which PPO suppresses the likelihood derivative.
+    pub suppressed: f64,
     pub grad_norm: f64,
     pub actor_grad: f64,
     pub critic_grad: f64,
@@ -129,6 +134,12 @@ pub struct Model {
     updates: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     priors: Option<PriorHeads>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    direct: Option<PriorHeads>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    context: Option<PriorHeads>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    separate: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -164,6 +175,9 @@ struct Layout {
     residual_heads: Mat,
     offsets: Mat,
     counts: Counts,
+    direct: Mat,
+    context: Mat,
+    duplicate: usize,
 }
 impl Layout {
     fn new(s: &Schema, n: Network, priors: Option<&PriorHeads>) -> Result<Self> {
@@ -230,6 +244,17 @@ impl Layout {
             residual_heads,
             offsets,
             counts,
+            direct: Mat {
+                start: end,
+                rows: 0,
+                cols: h,
+            },
+            context: Mat {
+                start: end,
+                rows: 0,
+                cols: h,
+            },
+            duplicate: end,
         })
     }
     fn initialize(&self, mut seed: u64) -> Vec<f32> {
@@ -267,6 +292,7 @@ struct Forward {
     values: Tensor<1>,
     /// Rows are concatenated in depth-major, then lane-major order.
     stages: Vec<Tensor<1>>,
+    logits: Vec<Vec<Vec<f64>>>,
     traces: Vec<Trace>,
 }
 struct Encoded {
@@ -295,6 +321,9 @@ impl Model {
             params,
             updates: 0,
             priors: None,
+            direct: None,
+            context: None,
+            separate: false,
         })
     }
     /// Start selected heads at their exact candidate-bias distribution.
@@ -303,7 +332,7 @@ impl Model {
     pub fn with_prior_heads(mut self, heads: &[u16], gain: f32) -> Result<Self> {
         self.validate()?;
         ensure(
-            self.updates == 0 && self.priors.is_none(),
+            self.unexpanded() && self.priors.is_none(),
             "configure priors once before training",
         )?;
         let mut heads = heads.to_vec();
@@ -322,7 +351,7 @@ impl Model {
             .map_or((&[], 1.), |p| (&p.heads, p.gain))
     }
     fn layout(&self) -> Result<Layout> {
-        Layout::new(&self.schema, self.network, self.priors.as_ref())
+        self.extended_layout()
     }
     pub fn counts(&self) -> Counts {
         self.layout().expect("validated model").counts
@@ -350,6 +379,23 @@ impl Model {
         )
     }
     fn encode(&self, states: &[&State], l: &Layout, w: &Tensor<1>) -> Result<Encoded> {
+        let mut encoded = self.encode_once(states, l, w)?;
+        if self.separate {
+            let actor = Tensor::cat(
+                vec![
+                    w.clone().narrow(0, l.duplicate, l.critic.start),
+                    w.clone()
+                        .narrow(0, l.critic.start, l.duplicate - l.critic.start),
+                ],
+                0,
+            );
+            let original = encoded.value;
+            encoded = self.encode_once(states, l, &actor)?;
+            encoded.value = original;
+        }
+        Ok(encoded)
+    }
+    fn encode_once(&self, states: &[&State], l: &Layout, w: &Tensor<1>) -> Result<Encoded> {
         let b = states.len();
         let n = self.network;
         let s = &self.schema;
@@ -476,7 +522,10 @@ impl Checkpoint for Model {
         ensure(
             next.network == self.network
                 && next.schema == self.schema
-                && next.priors == self.priors,
+                && next.priors == self.priors
+                && next.context == self.context
+                && next.direct == self.direct
+                && next.separate == self.separate,
             "incompatible checkpoint binding",
         )?;
         *self = next;
@@ -511,7 +560,7 @@ impl Provider for Recorded<'_> {
 enum Selection<'a> {
     Greedy,
     Draw(&'a mut [u64]),
-    Force(&'a [Vec<Token>]),
+    Force(&'a [Vec<Token>], bool),
 }
 impl Model {
     /// One decision per independent lane. At each depth only active candidates
@@ -548,6 +597,7 @@ impl Model {
             })
             .collect::<Vec<_>>();
         let mut stages = vec![];
+        let mut logits = vec![vec![]; b];
         let mut paths = vec![vec![]; b];
         let mut alive = vec![true; b];
         let mut hidden = encoded.global.clone();
@@ -565,7 +615,7 @@ impl Model {
                 match p.next(&paths[i])? {
                     Support::Complete => {
                         ensure(depth > 0, "empty completed action")?;
-                        if let Selection::Force(given) = &selection {
+                        if let Selection::Force(given, _) = &selection {
                             ensure(
                                 given[i].len() == depth,
                                 "unexpected suffix on complete path",
@@ -598,15 +648,14 @@ impl Model {
             if total == 0 {
                 break;
             }
-            let keys = Tensor::cat(
+            let inputs = Tensor::cat(
                 vec![
                     matrix(features, total, stride),
                     encoded.entities.clone().select(0, indices(pointers)),
                 ],
                 1,
-            )
-            .matmul(l.keys.get(w))
-            .tanh();
+            );
+            let keys = inputs.clone().matmul(l.keys.get(w)).tanh();
             let (priors, gain) = self.prior_heads();
             let residual_rows: Vec<_> = if priors.is_empty() {
                 vec![]
@@ -629,9 +678,52 @@ impl Model {
                 );
                 query = query * scales.select(0, indices(residual_rows.clone()));
             }
-            let query = query.select(0, indices(owners));
+            let instances = indices(owners);
+            let query = query.select(0, instances.clone());
             let scores = (query * keys.clone()).sum_dim(1).reshape([total])
                 / (self.network.head as f32).sqrt();
+            let scores = if self.context.is_some() || self.direct.is_some() {
+                let prefix =
+                    Tensor::cat(vec![hidden.clone(), filled(b, 1, 1.)], 1).select(0, instances);
+                let mut out = scores;
+                for (cfg, mat, replace) in [
+                    (&self.direct, l.direct, true),
+                    (&self.context, l.context, false),
+                ] {
+                    if let Some(p) = cfg {
+                        let mask = supports
+                            .iter()
+                            .flatten()
+                            .map(|c| {
+                                if p.heads.contains(&c.token.head) {
+                                    1.
+                                } else {
+                                    0.
+                                }
+                            })
+                            .collect::<Vec<f32>>();
+                        if mask.contains(&1.) {
+                            let basis = if replace {
+                                inputs.clone().narrow(1, 0, self.schema.candidate)
+                            } else {
+                                inputs.clone()
+                            };
+                            let y = (basis.matmul(mat.get(w)) * prefix.clone())
+                                .sum_dim(1)
+                                .reshape([total])
+                                * p.gain;
+                            let m = vector(&mask);
+                            if replace {
+                                out = out * (m.clone() * (-1.) + 1.);
+                            }
+                            out = out + y * m;
+                        }
+                    }
+                }
+                out
+            } else {
+                scores
+            };
             let raw = to_vec(scores.clone())?;
             stages.push(scores);
             let mut offset = 0;
@@ -665,6 +757,9 @@ impl Model {
                         x as f64 + c.bias + adjustment
                     })
                     .collect::<Vec<_>>();
+                if matches!(selection, Selection::Force(_, true)) {
+                    logits[i].push(probabilities.clone());
+                }
                 let mut best = 0;
                 for j in 1..n {
                     if probabilities[j] > probabilities[best] {
@@ -698,7 +793,7 @@ impl Model {
                                 .unwrap_or(n - 1)
                         }
                     }
-                    Selection::Force(given) => {
+                    Selection::Force(given, _) => {
                         let token = given[i].get(depth).ok_or_else(|| {
                             Error::Action(format!("incomplete path at prefix {depth}"))
                         })?;
@@ -734,6 +829,7 @@ impl Model {
         Ok(Forward {
             values: encoded.value,
             stages,
+            logits,
             traces,
         })
     }
@@ -784,13 +880,21 @@ impl Model {
             .forward(
                 &[state],
                 &[provider],
-                Selection::Force(&[path.to_vec()]),
+                Selection::Force(&[path.to_vec()], false),
                 &vector(&self.params),
             )?
             .traces
             .remove(0))
     }
     fn replay(&self, traces: &[&Trace], w: &Tensor<1>) -> Result<Forward> {
+        self.replay_with_scores(traces, w, false)
+    }
+    fn replay_with_scores(
+        &self,
+        traces: &[&Trace],
+        w: &Tensor<1>,
+        capture: bool,
+    ) -> Result<Forward> {
         for t in traces {
             t.check()?;
         }
@@ -801,7 +905,10 @@ impl Model {
                 .iter()
                 .map(|r| r as &dyn Provider)
                 .collect::<Vec<_>>(),
-            Selection::Force(&traces.iter().map(|t| t.tokens()).collect::<Vec<_>>()),
+            Selection::Force(
+                &traces.iter().map(|t| t.tokens()).collect::<Vec<_>>(),
+                capture,
+            ),
             w,
         )
     }
@@ -837,6 +944,7 @@ impl Optim {
 struct Row<'a> {
     behavior: &'a Trace,
     target: Option<Target>,
+    score: Option<(f64, Option<usize>)>,
 }
 struct Objective {
     stats: Stats,
@@ -864,7 +972,7 @@ fn norm(g: &[f64]) -> f64 {
     g.iter().map(|x| x * x).sum::<f64>().sqrt()
 }
 /// Loss and derivative wrt one *joint* log likelihood.
-fn surrogate(ratio: f64, adv: f64, clip: Option<f64>) -> (f64, f64, bool) {
+pub fn clip_terms(ratio: f64, adv: f64, clip: Option<f64>) -> (f64, f64, bool) {
     let bound = if let Some(c) = clip {
         ratio.clamp(1. - c, 1. + c)
     } else {
@@ -895,12 +1003,15 @@ impl Objective {
             stats.ratio_max = stats.ratio_max.max(ratio);
             stats.nll -= new.log_prob;
             stats.approx_kl += ratio - 1. - log_ratio;
-            let (dlog, dvalue) = if let Some(target) = &r.target {
-                let (actor, dlog, outside) = surrogate(ratio, target.advantage, opt.clip);
+            let (dlog, dvalue) = if let Some((weight, _)) = r.score {
+                (weight, 0.)
+            } else if let Some(target) = &r.target {
+                let (actor, dlog, outside) = clip_terms(ratio, target.advantage, opt.clip);
                 let error = new.value - target.target;
                 self.target_variation.add(target.target);
                 self.residual_variation.add(error);
                 stats.clipped += f64::from(outside);
+                stats.suppressed += f64::from(outside && dlog == 0. && target.advantage != 0.);
                 stats.value_error += error * error;
                 stats.loss += actor + 0.5 * opt.critic * error * error;
                 (dlog, opt.critic * error)
@@ -911,8 +1022,10 @@ impl Objective {
             dvalues.push(dvalue as f32);
             for (k, c) in new.choices.iter().enumerate() {
                 let grad = &mut stages[k];
-                if c.candidates.len() == 1 {
-                    grad.push(0.);
+                if c.candidates.len() == 1
+                    || r.score.and_then(|x| x.1).is_some_and(|depth| depth != k)
+                {
+                    grad.resize(grad.len() + c.candidates.len(), 0.);
                     continue;
                 }
                 let head = c.candidates[0].token.head;
@@ -931,6 +1044,7 @@ impl Objective {
                 h.selected_prob += p[c.chosen];
                 let entropy = -p.iter().map(|x| x * x.ln()).sum::<f64>();
                 h.entropy += entropy;
+                h.relative_entropy += entropy / (p.len() as f64).ln();
                 // At a recorded prefix this is exact conditional KL. Averaging over
                 // recorded prefixes estimates a quantity under the behavior law.
                 h.kl += old.choices[k]
@@ -977,7 +1091,7 @@ impl Objective {
         }
         // A separate value-only VJP partitions the shared norm. It never
         // enters the optimizer or reevaluates any action support.
-        if dvalues.iter().any(|&v| v != 0.) {
+        if !self.shared_critic.is_empty() && dvalues.iter().any(|&v| v != 0.) {
             let weights = vector(&model.params).require_grad();
             let states = rows.iter().map(|r| &r.behavior.state).collect::<Vec<_>>();
             let values = model.encode(&states, &layout, &weights)?.value;
@@ -999,6 +1113,15 @@ impl Model {
         denominator: usize,
         opt: Optim,
     ) -> Result<(Stats, Vec<f64>)> {
+        let g = self.differentiate_parts(rows, denominator, opt)?;
+        Ok((g.stats, g.total))
+    }
+    fn differentiate_parts(
+        &self,
+        rows: &[Row<'_>],
+        denominator: usize,
+        opt: Optim,
+    ) -> Result<Gradients> {
         self.validate()?;
         opt.validate()?;
         ensure(
@@ -1045,6 +1168,7 @@ impl Model {
         stats.approx_kl /= decisions;
         stats.value_error /= decisions;
         stats.clipped /= decisions;
+        stats.suppressed /= decisions;
         stats.grad_norm = norm(&grads);
         stats.actor_grad = norm(&grads[counts.total - counts.actor..]);
         stats.critic_grad = norm(&grads[counts.shared..counts.shared + counts.critic]);
@@ -1062,6 +1186,7 @@ impl Model {
         for mut h in by_head.into_values() {
             h.nll /= h.n as f64;
             h.entropy /= h.n as f64;
+            h.relative_entropy /= h.n as f64;
             h.kl /= h.n as f64;
             h.selected_prob /= h.n as f64;
             h.score_grad = h.score_grad.sqrt() / denominator as f64;
@@ -1077,26 +1202,17 @@ impl Model {
             stats.loss.is_finite() && stats.grad_norm.is_finite() && stats.approx_kl.is_finite(),
             "nonfinite loss or gradient",
         )?;
-        Ok((stats, grads))
+        Ok(Gradients::new(
+            stats,
+            grads,
+            shared_critic,
+            counts,
+            denominator,
+        ))
     }
     fn update(&mut self, result: (Stats, Vec<f64>), opt: Optim) -> Result<Stats> {
         let (stats, g) = result;
-        let scale = opt.max_grad / stats.grad_norm.max(opt.max_grad);
-        let mut next = self.clone();
-        next.updates = next
-            .updates
-            .checked_add(1)
-            .ok_or_else(|| Error::State("update overflow".into()))?;
-        let d1 = 1. - 0.9f64.powf(next.updates as f64);
-        let d2 = 1. - 0.999f64.powf(next.updates as f64);
-        for (i, x) in g.into_iter().enumerate() {
-            let x = x * scale;
-            next.m[i] = 0.9 * self.m[i] + 0.1 * x;
-            next.v[i] = 0.999 * self.v[i] + 0.001 * x * x;
-            next.params[i] -= (opt.lr * (next.m[i] / d1) / ((next.v[i] / d2).sqrt() + 1e-8)) as f32;
-        }
-        next.validate()?;
-        *self = next;
+        self.apply_gradient(&g, opt, Groups::default())?;
         Ok(stats)
     }
     /// Per-example joint NLL and its gradient in flat parameter order.
@@ -1106,6 +1222,7 @@ impl Model {
             .map(|t| Row {
                 behavior: t,
                 target: None,
+                score: None,
             })
             .collect::<Vec<_>>();
         self.differentiate(&rows, rows.len(), Optim::default())
@@ -1117,6 +1234,7 @@ impl Model {
             .map(|t| Row {
                 behavior: t,
                 target: None,
+                score: None,
             })
             .collect::<Vec<_>>();
         self.update(self.differentiate(&rows, rows.len(), optim)?, optim)
@@ -1130,42 +1248,10 @@ impl Model {
         lambda: f64,
         optim: Optim,
     ) -> Result<(Stats, Vec<f64>)> {
-        let mut rows = vec![];
-        for episode in episodes {
-            let y = targets(episode, gamma, lambda)?;
-            for (i, (s, target)) in episode.iter().zip(y).enumerate() {
-                ensure(
-                    i + 1 == episode.len() || (!s.terminated && !s.truncated),
-                    "split each lane at reset before PPO",
-                )?;
-                rows.push(Row {
-                    behavior: &s.trace,
-                    target: Some(target),
-                });
-            }
-        }
-        ensure(!rows.is_empty(), "no samples")?;
-        let mean = rows
-            .iter()
-            .map(|r| r.target.as_ref().unwrap().advantage)
-            .sum::<f64>()
-            / rows.len() as f64;
-        let variance = rows
-            .iter()
-            .map(|r| (r.target.as_ref().unwrap().advantage - mean).powi(2))
-            .sum::<f64>()
-            / rows.len() as f64;
-        if optim.normalize {
-            let std = (variance + 1e-8).sqrt();
-            for row in &mut rows {
-                let y = row.target.as_mut().unwrap();
-                y.advantage = (y.advantage - mean) / std;
-            }
-        }
-        let (mut stats, g) = self.differentiate(&rows, episodes.len(), optim)?;
-        stats.advantage_mean = mean;
-        stats.advantage_std = variance.sqrt();
-        Ok((stats, g))
+        let frozen = Frozen::new(episodes, gamma, lambda, optim.normalize)?;
+        let all = (0..episodes.len()).collect::<Vec<_>>();
+        let gradients = self.frozen_gradient(&frozen, &all, optim)?;
+        Ok((gradients.stats, gradients.total))
     }
     /// One Adam step. Multiple epochs must reuse frozen transitions.
     pub fn ppo(
