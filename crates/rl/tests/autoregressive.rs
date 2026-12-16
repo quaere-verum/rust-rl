@@ -99,7 +99,7 @@ fn enumerable_mass_entropy_and_rejections() -> Result<()> {
 
 #[test]
 fn mixed_lane_gradients_and_references_survive_remapping() -> Result<()> {
-    for encoder in [Encoder::Pooled, Encoder::Attention] {
+    for encoder in [Encoder::Pooled, Encoder::Attention, Encoder::Relational] {
         let m = model(encoder);
         let p = Pick::default();
         let q = Pick { extra: true, ..p };
@@ -220,7 +220,7 @@ fn exact(m: &Model) -> Result<f64> {
 }
 #[test]
 fn expected_variable_length_gradient_has_episode_units() -> Result<()> {
-    for family in [Encoder::Pooled, Encoder::Attention] {
+    for family in [Encoder::Pooled, Encoder::Attention, Encoder::Relational] {
         let m = model(family);
         let opts = Optim {
             normalize: false,
@@ -265,11 +265,23 @@ fn expected_variable_length_gradient_has_episode_units() -> Result<()> {
         let norm = grad.iter().map(|x| x * x).sum::<f64>().sqrt();
         assert!(norm > 0.005);
         let direction = grad.iter().map(|x| x / norm).collect::<Vec<_>>();
-        let eps = 0.005;
+        let eps = if family == Encoder::Relational {
+            0.001
+        } else {
+            0.005
+        };
         let finite = (exact(&perturb(&m, &direction, eps)?)?
             - exact(&perturb(&m, &direction, -eps)?)?)
             / (2. * eps);
-        close(norm, finite, 2e-4);
+        close(
+            norm,
+            finite,
+            if family == Encoder::Relational {
+                5e-4
+            } else {
+                2e-4
+            },
+        );
         let biased = wrong
             .iter()
             .zip(&direction)
@@ -800,5 +812,97 @@ fn independent_critic_preserves_actor_and_respects_block_limits() -> Result<()> 
     let y = independent.evaluate(&t)?;
     assert_eq!(t.choices, y.choices);
     assert_ne!(t.value, y.value);
+    Ok(())
+}
+
+#[test]
+fn relational_encoder_film_transformer_separate_critic_and_checkpoints() -> Result<()> {
+    let p = Pick::default();
+    let q = Pick { extra: true, ..p };
+    let rev = Pick { reverse: true, ..p };
+    for depth in [0usize, 2] {
+        let net = Network {
+            encoder: Encoder::Relational,
+            width: 8,
+            depth,
+            attention: 8,
+            attn_heads: 4,
+            head: 8,
+            ..Default::default()
+        };
+        let base = Model::new(p.schema(), net, 77)?.with_prior_heads(&[0], 3.)?;
+        // Entity order invariance and padded-lane batch invariance.
+        let t_p = traces(&base, p)?;
+        let t_rev = traces(&base, rev)?;
+        assert_eq!(t_p.len(), t_rev.len());
+        for a in &t_p {
+            let b = t_rev
+                .iter()
+                .find(|x| x.tokens() == a.tokens())
+                .expect("matching reversed path");
+            close(a.log_prob, b.log_prob, 1e-6);
+            close(a.value, b.value, 1e-6);
+        }
+        let t_q = traces(&base, q)?;
+        let batch = base.evaluate_batch(&[t_p[2].clone(), t_q[2].clone()])?;
+        close(batch[0].log_prob, t_p[2].log_prob, 2e-5);
+        close(batch[0].value, t_p[2].value, 2e-5);
+        close(batch[1].log_prob, t_q[2].log_prob, 2e-5);
+        close(batch[1].value, t_q[2].value, 2e-5);
+
+        // Separate critic preserves initial outputs and cleanly partitions gradients/blocks.
+        let mut split = base.clone().with_separate_critic()?;
+        let c = split.counts();
+        assert_eq!(c.shared, 0);
+        assert_eq!(c.total, base.counts().total + base.counts().shared);
+        let flat = split
+            .blocks()
+            .into_iter()
+            .flat_map(|(_, r)| r)
+            .collect::<Vec<_>>();
+        assert_eq!(flat, (0..c.total).collect::<Vec<_>>());
+        assert_eq!(split.evaluate(&t_p[2])?, t_p[2]);
+
+        let eps = vec![
+            vec![step(&t_p[2], Reward::One(1.), None)],
+            vec![step(&t_q[1], Reward::One(0.), None)],
+        ];
+        let frozen = Frozen::new(&eps, 1., 1., true)?;
+        let opt = Optim {
+            normalize: true,
+            ..Default::default()
+        };
+        let g = split.frozen_gradient(&frozen, &[0, 1], opt)?;
+        assert!(g.actor[..c.critic].iter().all(|x| *x == 0.));
+        assert!(g.critic[c.critic..].iter().all(|x| *x == 0.));
+
+        let mut fast = split.clone();
+        fast.frozen_update(&frozen, &[0, 1], opt, Groups::default())?;
+        split.apply_gradient(&g.total, opt, Groups::default())?;
+        assert_eq!(fast.parameters(), split.parameters());
+        assert_eq!(fast.moments(), split.moments());
+
+        // Checkpoint round-trip.
+        let mut restored = base.clone().with_separate_critic()?;
+        restored.restore(&split.checkpoint()?)?;
+        assert_eq!(restored.parameters(), split.parameters());
+        assert_eq!(restored.moments(), split.moments());
+    }
+    // Reject non-divisible attention / attn_heads.
+    assert!(
+        Model::new(
+            p.schema(),
+            Network {
+                encoder: Encoder::Relational,
+                width: 8,
+                attention: 6,
+                attn_heads: 4,
+                head: 8,
+                ..Default::default()
+            },
+            1,
+        )
+        .is_err()
+    );
     Ok(())
 }

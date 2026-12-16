@@ -130,7 +130,11 @@ impl Model {
         let mut end = l.counts.total;
         for (opt, mat, dim) in [
             (&self.direct, &mut l.direct, self.schema.candidate),
-            (&self.context, &mut l.context, l.keys.rows),
+            (
+                &self.context,
+                &mut l.context,
+                self.schema.candidate + self.network.width + self.schema.heads,
+            ),
         ] {
             if let Some(p) = opt {
                 ensure(
@@ -151,7 +155,7 @@ impl Model {
         }
         l.duplicate = end;
         if self.separate {
-            end += l.critic.start;
+            end += l.encoder_end;
             l.counts.critic += l.counts.shared;
             l.counts.shared = 0;
         }
@@ -206,7 +210,7 @@ impl Model {
         )?;
         self.separate = true;
         let l = self.layout()?;
-        self.params.extend_from_within(..l.critic.start);
+        self.params.extend_from_within(..l.encoder_end);
         self.m.resize(l.counts.total, 0.);
         self.v.resize(l.counts.total, 0.);
         Ok(self)
@@ -222,9 +226,9 @@ impl Model {
                 } else {
                     "shared"
                 },
-                0..l.critic.start,
+                0..l.encoder_end,
             ),
-            ("value", l.critic.start..l.keys.start),
+            ("value", l.encoder_end..l.keys.start),
             ("keys", l.keys.start..l.query.start),
             ("query", l.query.start..l.recurrence.start),
             ("recurrence", l.recurrence.start..l.residual_heads.start),

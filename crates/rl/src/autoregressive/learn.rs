@@ -1,17 +1,22 @@
 use super::*;
 mod evidence;
+mod relational;
 pub use evidence::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum Encoder {
     #[default]
     Pooled,
     Attention,
+    Relational,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum Pooling {
     #[default]
     Mean,
     SqrtCount,
+}
+fn default_attn_heads() -> usize {
+    4
 }
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -21,6 +26,8 @@ pub struct Network {
     pub depth: usize,
     pub pooling: Pooling,
     pub attention: usize,
+    #[serde(default = "default_attn_heads")]
+    pub attn_heads: usize,
     pub head: usize,
 }
 impl Default for Network {
@@ -31,6 +38,7 @@ impl Default for Network {
             depth: 1,
             pooling: Pooling::Mean,
             attention: 8,
+            attn_heads: 4,
             head: 12,
         }
     }
@@ -174,7 +182,9 @@ struct Layout {
     global: Mat,
     residual: Vec<Mat>,
     attention: Option<[Mat; 3]>,
+    relational: Option<relational::RelationalLayout>,
     fusion: Mat,
+    encoder_end: usize,
     critic: Mat,
     keys: Mat,
     query: Mat,
@@ -218,23 +228,110 @@ impl Layout {
         };
         let w = n.width;
         let h = n.head;
-        let inputs = add(s.entity + s.kinds, w);
-        let global = add(s.global + 1, w);
-        let residual = (0..n.depth).map(|_| add(w, w)).collect();
-        let attention = (n.encoder == Encoder::Attention)
-            .then(|| [add(w, n.attention), add(w, n.attention), add(w, w)]);
-        let fusion = add((s.kinds + 1) * (w + 1), h);
-        let critic = add(h + 1, 1);
-        let keys = add(s.candidate + w + s.heads, h);
-        let query = add(s.heads, h);
-        let recurrence = add(h, h);
+        let (
+            inputs,
+            global,
+            residual,
+            attention,
+            relational,
+            fusion,
+            encoder_end,
+            critic,
+            keys,
+            query,
+            recurrence,
+        ) = if n.encoder == Encoder::Relational {
+            ensure(
+                (1..=64).contains(&n.attn_heads) && n.attention.is_multiple_of(n.attn_heads),
+                "relational encoder requires attention dimension divisible by attn_heads",
+            )?;
+            let inputs = add(s.entity + s.kinds + 1, w);
+            let global = add(s.global + 1, w);
+            let ln_e = add(2, w);
+            let ln_g = add(2, w);
+            let film = add(w + 1, 2 * w);
+            let blocks = (0..n.depth)
+                .map(|_| relational::Block {
+                    ln1: add(2, w),
+                    wq: add(w, n.attention),
+                    wk: add(w, n.attention),
+                    wv: add(w, n.attention),
+                    wo: add(n.attention + 1, w),
+                    ln2: add(2, w),
+                    ff1: add(w + 1, 2 * w),
+                    ff2: add(2 * w + 1, w),
+                })
+                .collect();
+            let ln_out = add(2, w);
+            let fusion = add(3 * w + s.kinds + 1, h);
+            let ln_ctx = add(2, h);
+            let critic_hidden = add(h + 1, h);
+            let encoder_end = critic_hidden.start;
+            let critic = add(h + 1, 1);
+            let keys = add(s.candidate + w + s.heads + 1, h);
+            let ln_k = add(2, h);
+            let query = add(s.heads, h);
+            let ln_q = add(2, h);
+            let recurrence = add(2 * h + 1, h);
+            let ln_rec = add(2, h);
+            let rel = relational::RelationalLayout {
+                ln_e,
+                ln_g,
+                film,
+                blocks,
+                ln_out,
+                ln_ctx,
+                critic_hidden,
+                ln_k,
+                ln_q,
+                ln_rec,
+            };
+            (
+                inputs,
+                global,
+                vec![],
+                None,
+                Some(rel),
+                fusion,
+                encoder_end,
+                critic,
+                keys,
+                query,
+                recurrence,
+            )
+        } else {
+            let inputs = add(s.entity + s.kinds, w);
+            let global = add(s.global + 1, w);
+            let residual = (0..n.depth).map(|_| add(w, w)).collect();
+            let attention = (n.encoder == Encoder::Attention)
+                .then(|| [add(w, n.attention), add(w, n.attention), add(w, w)]);
+            let fusion = add((s.kinds + 1) * (w + 1), h);
+            let critic = add(h + 1, 1);
+            let encoder_end = critic.start;
+            let keys = add(s.candidate + w + s.heads, h);
+            let query = add(s.heads, h);
+            let recurrence = add(h, h);
+            (
+                inputs,
+                global,
+                residual,
+                attention,
+                None,
+                fusion,
+                encoder_end,
+                critic,
+                keys,
+                query,
+                recurrence,
+            )
+        };
         // Suffix only. Opting in cannot consume the common initialization stream.
         let residual_heads = add(prior_rows, h);
         let offsets = add(prior_rows, s.candidate);
         ensure(end <= 16_000_000, "parameter count exceeds limit")?;
         let counts = Counts {
-            shared: critic.start,
-            critic: h + 1,
+            shared: encoder_end,
+            critic: keys.start - encoder_end,
             actor: end - keys.start,
             total: end,
         };
@@ -243,7 +340,9 @@ impl Layout {
             global,
             residual,
             attention,
+            relational,
             fusion,
+            encoder_end,
             critic,
             keys,
             query,
@@ -266,6 +365,44 @@ impl Layout {
     }
     fn initialize(&self, mut seed: u64) -> Vec<f32> {
         let mut params = vec![0.; self.counts.total];
+        if let Some(rel) = &self.relational {
+            let res_scale = 1. / (2. * rel.blocks.len().max(1) as f64).sqrt();
+            relational::init_linear(&mut params, self.inputs, &mut seed, 1.);
+            relational::init_linear(&mut params, self.global, &mut seed, 1.);
+            relational::init_ln(&mut params, rel.ln_e);
+            relational::init_ln(&mut params, rel.ln_g);
+            relational::init_linear(&mut params, rel.film, &mut seed, 1.);
+            for blk in &rel.blocks {
+                relational::init_ln(&mut params, blk.ln1);
+                for m in [blk.wq, blk.wk, blk.wv] {
+                    let bound = (6. / (m.rows + m.cols) as f64).sqrt();
+                    for x in &mut params[m.start..m.start + m.rows * m.cols] {
+                        *x = ((random(&mut seed) * 2. - 1.) * bound) as f32;
+                    }
+                }
+                relational::init_linear(&mut params, blk.wo, &mut seed, res_scale);
+                relational::init_ln(&mut params, blk.ln2);
+                relational::init_linear(&mut params, blk.ff1, &mut seed, 1.);
+                relational::init_linear(&mut params, blk.ff2, &mut seed, res_scale);
+            }
+            relational::init_ln(&mut params, rel.ln_out);
+            relational::init_linear(&mut params, self.fusion, &mut seed, 1.);
+            relational::init_ln(&mut params, rel.ln_ctx);
+            relational::init_linear(&mut params, rel.critic_hidden, &mut seed, 1.);
+            relational::init_linear(&mut params, self.critic, &mut seed, 1.);
+            relational::init_linear(&mut params, self.keys, &mut seed, 1.);
+            relational::init_ln(&mut params, rel.ln_k);
+            let q_bound = (6. / (self.query.rows + self.query.cols) as f64).sqrt();
+            for x in
+                &mut params[self.query.start..self.query.start + self.query.rows * self.query.cols]
+            {
+                *x = ((random(&mut seed) * 2. - 1.) * q_bound) as f32;
+            }
+            relational::init_ln(&mut params, rel.ln_q);
+            relational::init_linear(&mut params, self.recurrence, &mut seed, 1.);
+            relational::init_ln(&mut params, rel.ln_rec);
+            return params;
+        }
         let mut init = |m: Mat| {
             let bound = (6. / (m.rows + m.cols) as f64).sqrt();
             for x in &mut params[m.start..m.start + m.rows * m.cols] {
@@ -402,9 +539,9 @@ impl Model {
         if self.separate {
             let actor = Tensor::cat(
                 vec![
-                    w.clone().narrow(0, l.duplicate, l.critic.start),
+                    w.clone().narrow(0, l.duplicate, l.encoder_end),
                     w.clone()
-                        .narrow(0, l.critic.start, l.duplicate - l.critic.start),
+                        .narrow(0, l.encoder_end, l.duplicate - l.encoder_end),
                 ],
                 0,
             );
@@ -421,6 +558,9 @@ impl Model {
         w: &Tensor<1>,
         trusted: bool,
     ) -> Result<Encoded> {
+        if let Some(rel) = &l.relational {
+            return self.encode_relational(states, l, rel, w, trusted);
+        }
         let dev = w.device();
         let b = states.len();
         let n = self.network;
@@ -730,7 +870,11 @@ impl Model {
                 ],
                 1,
             );
-            let keys = inputs.clone().matmul(l.keys.get(w)).tanh();
+            let keys = if let Some(rel) = &l.relational {
+                relational::layer_norm(relational::linear(inputs.clone(), l.keys, w), rel.ln_k, w)
+            } else {
+                inputs.clone().matmul(l.keys.get(w)).tanh()
+            };
             let (priors, gain) = self.prior_heads();
             let residual_rows: Vec<_> = if priors.is_empty() {
                 vec![]
@@ -742,8 +886,14 @@ impl Model {
                     })
                     .collect()
             };
-            let mut query =
-                (hidden.clone() + l.query.get(w).select(0, indices_on(heads, &dev))).tanh();
+            let mut query = {
+                let raw_q = hidden.clone() + l.query.get(w).select(0, indices_on(heads, &dev));
+                if let Some(rel) = &l.relational {
+                    relational::layer_norm(raw_q, rel.ln_q, w)
+                } else {
+                    raw_q.tanh()
+                }
+            };
             if residual_rows.iter().any(|&r| (r as usize) < priors.len()) {
                 let scales = Tensor::cat(
                     vec![
@@ -901,10 +1051,23 @@ impl Model {
                     probabilities,
                 });
             }
-            hidden = (hidden.matmul(l.recurrence.get(w)) * 0.5
-                + encoded.global.clone()
-                + keys.select(0, indices_on(selected, &dev)))
-            .tanh();
+            let chosen_keys = keys.select(0, indices_on(selected, &dev));
+            hidden = if let Some(rel) = &l.relational {
+                let rec_in = Tensor::cat(vec![hidden.clone(), chosen_keys], 1);
+                relational::layer_norm(
+                    hidden
+                        + burn::tensor::activation::silu(relational::linear(
+                            rec_in,
+                            l.recurrence,
+                            w,
+                        )),
+                    rel.ln_rec,
+                    w,
+                )
+            } else {
+                (hidden.matmul(l.recurrence.get(w)) * 0.5 + encoded.global.clone() + chosen_keys)
+                    .tanh()
+            };
         }
         if matches!(selection, Selection::Recorded(..)) {
             for t in &traces {
