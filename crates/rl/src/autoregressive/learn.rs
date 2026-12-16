@@ -8,6 +8,7 @@ pub enum Encoder {
     Pooled,
     Attention,
     Relational,
+    Latent,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum Pooling {
@@ -240,28 +241,59 @@ impl Layout {
             keys,
             query,
             recurrence,
-        ) = if n.encoder == Encoder::Relational {
-            ensure(
-                (1..=64).contains(&n.attn_heads) && n.attention.is_multiple_of(n.attn_heads),
-                "relational encoder requires attention dimension divisible by attn_heads",
-            )?;
+        ) = if matches!(n.encoder, Encoder::Relational | Encoder::Latent) {
+            if n.encoder == Encoder::Relational {
+                ensure(
+                    (1..=64).contains(&n.attn_heads) && n.attention.is_multiple_of(n.attn_heads),
+                    "relational encoder requires attention dimension divisible by attn_heads",
+                )?;
+            } else {
+                ensure(
+                    (1..=64).contains(&n.attn_heads),
+                    "latent encoder requires 1..=64 latent slots (attn_heads)",
+                )?;
+            }
             let inputs = add(s.entity + s.kinds + 1, w);
             let global = add(s.global + 1, w);
             let ln_e = add(2, w);
             let ln_g = add(2, w);
             let film = add(w + 1, 2 * w);
-            let blocks = (0..n.depth)
-                .map(|_| relational::Block {
-                    ln1: add(2, w),
-                    wq: add(w, n.attention),
-                    wk: add(w, n.attention),
-                    wv: add(w, n.attention),
-                    wo: add(n.attention + 1, w),
-                    ln2: add(2, w),
-                    ff1: add(w + 1, 2 * w),
-                    ff2: add(2 * w + 1, w),
-                })
-                .collect();
+            let (blocks, latent_blocks) = if n.encoder == Encoder::Relational {
+                let blocks = (0..n.depth)
+                    .map(|_| relational::Block {
+                        ln1: add(2, w),
+                        wq: add(w, n.attention),
+                        wk: add(w, n.attention),
+                        wv: add(w, n.attention),
+                        wo: add(n.attention + 1, w),
+                        ln2: add(2, w),
+                        ff1: add(w + 1, 2 * w),
+                        ff2: add(2 * w + 1, w),
+                    })
+                    .collect();
+                (blocks, vec![])
+            } else {
+                let k_slots = n.attn_heads;
+                let d_slot = n.attention;
+                let latent_blocks = (0..n.depth)
+                    .map(|_| relational::LatentBlock {
+                        ln_e: add(2, w),
+                        ln_g: add(2, w),
+                        wq: add(w + 1, k_slots * d_slot),
+                        wk: add(w, d_slot),
+                        wv: add(w, d_slot),
+                        wg_out: add(k_slots * d_slot + 1, w),
+                        wrq: add(w, d_slot),
+                        wrk: add(d_slot, d_slot),
+                        we_out: add(d_slot + 1, w),
+                        film: add(w + 1, 2 * w),
+                        ln_ff: add(2, w),
+                        ff1: add(w + 1, 2 * w),
+                        ff2: add(2 * w + 1, w),
+                    })
+                    .collect();
+                (vec![], latent_blocks)
+            };
             let ln_out = add(2, w);
             let fusion = add(3 * w + s.kinds + 1, h);
             let ln_ctx = add(2, h);
@@ -279,6 +311,7 @@ impl Layout {
                 ln_g,
                 film,
                 blocks,
+                latent_blocks,
                 ln_out,
                 ln_ctx,
                 critic_hidden,
@@ -366,22 +399,40 @@ impl Layout {
     fn initialize(&self, mut seed: u64) -> Vec<f32> {
         let mut params = vec![0.; self.counts.total];
         if let Some(rel) = &self.relational {
-            let res_scale = 1. / (2. * rel.blocks.len().max(1) as f64).sqrt();
+            let depth = rel.blocks.len().max(rel.latent_blocks.len()).max(1);
+            let res_scale = 1. / (2. * depth as f64).sqrt();
             relational::init_linear(&mut params, self.inputs, &mut seed, 1.);
             relational::init_linear(&mut params, self.global, &mut seed, 1.);
             relational::init_ln(&mut params, rel.ln_e);
             relational::init_ln(&mut params, rel.ln_g);
             relational::init_linear(&mut params, rel.film, &mut seed, 1.);
+            let init_mat = |params: &mut [f32], m: Mat, seed: &mut u64| {
+                let bound = (6. / (m.rows + m.cols) as f64).sqrt();
+                for x in &mut params[m.start..m.start + m.rows * m.cols] {
+                    *x = ((random(seed) * 2. - 1.) * bound) as f32;
+                }
+            };
             for blk in &rel.blocks {
                 relational::init_ln(&mut params, blk.ln1);
                 for m in [blk.wq, blk.wk, blk.wv] {
-                    let bound = (6. / (m.rows + m.cols) as f64).sqrt();
-                    for x in &mut params[m.start..m.start + m.rows * m.cols] {
-                        *x = ((random(&mut seed) * 2. - 1.) * bound) as f32;
-                    }
+                    init_mat(&mut params, m, &mut seed);
                 }
                 relational::init_linear(&mut params, blk.wo, &mut seed, res_scale);
                 relational::init_ln(&mut params, blk.ln2);
+                relational::init_linear(&mut params, blk.ff1, &mut seed, 1.);
+                relational::init_linear(&mut params, blk.ff2, &mut seed, res_scale);
+            }
+            for blk in &rel.latent_blocks {
+                relational::init_ln(&mut params, blk.ln_e);
+                relational::init_ln(&mut params, blk.ln_g);
+                relational::init_linear(&mut params, blk.wq, &mut seed, 1.);
+                for m in [blk.wk, blk.wv, blk.wrq, blk.wrk] {
+                    init_mat(&mut params, m, &mut seed);
+                }
+                relational::init_linear(&mut params, blk.wg_out, &mut seed, res_scale);
+                relational::init_linear(&mut params, blk.we_out, &mut seed, res_scale);
+                relational::init_linear(&mut params, blk.film, &mut seed, res_scale);
+                relational::init_ln(&mut params, blk.ln_ff);
                 relational::init_linear(&mut params, blk.ff1, &mut seed, 1.);
                 relational::init_linear(&mut params, blk.ff2, &mut seed, res_scale);
             }
@@ -389,16 +440,16 @@ impl Layout {
             relational::init_linear(&mut params, self.fusion, &mut seed, 1.);
             relational::init_ln(&mut params, rel.ln_ctx);
             relational::init_linear(&mut params, rel.critic_hidden, &mut seed, 1.);
-            relational::init_linear(&mut params, self.critic, &mut seed, 1.);
+            relational::init_linear(&mut params, self.critic, &mut seed, 0.25);
             relational::init_linear(&mut params, self.keys, &mut seed, 1.);
-            relational::init_ln(&mut params, rel.ln_k);
+            relational::init_ln_scale(&mut params, rel.ln_k, 0.5);
             let q_bound = (6. / (self.query.rows + self.query.cols) as f64).sqrt();
             for x in
                 &mut params[self.query.start..self.query.start + self.query.rows * self.query.cols]
             {
                 *x = ((random(&mut seed) * 2. - 1.) * q_bound) as f32;
             }
-            relational::init_ln(&mut params, rel.ln_q);
+            relational::init_ln_scale(&mut params, rel.ln_q, 0.5);
             relational::init_linear(&mut params, self.recurrence, &mut seed, 1.);
             relational::init_ln(&mut params, rel.ln_rec);
             return params;

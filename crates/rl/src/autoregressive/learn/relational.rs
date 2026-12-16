@@ -16,12 +16,30 @@ pub(super) struct Block {
     pub ff2: Mat,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct LatentBlock {
+    pub ln_e: Mat,
+    pub ln_g: Mat,
+    pub wq: Mat,
+    pub wk: Mat,
+    pub wv: Mat,
+    pub wg_out: Mat,
+    pub wrq: Mat,
+    pub wrk: Mat,
+    pub we_out: Mat,
+    pub film: Mat,
+    pub ln_ff: Mat,
+    pub ff1: Mat,
+    pub ff2: Mat,
+}
+
 #[derive(Clone)]
 pub(super) struct RelationalLayout {
     pub ln_e: Mat,
     pub ln_g: Mat,
     pub film: Mat,
     pub blocks: Vec<Block>,
+    pub latent_blocks: Vec<LatentBlock>,
     pub ln_out: Mat,
     pub ln_ctx: Mat,
     pub critic_hidden: Mat,
@@ -52,11 +70,15 @@ pub(super) fn linear(x: Tensor<2>, m: Mat, w: &Tensor<1>) -> Tensor<2> {
     x.matmul(weight) + bias
 }
 
-pub(super) fn init_ln(params: &mut [f32], m: Mat) {
+pub(super) fn init_ln_scale(params: &mut [f32], m: Mat, gamma: f32) {
     debug_assert_eq!(m.rows, 2);
     let d = m.cols;
-    params[m.start..m.start + d].fill(1.);
+    params[m.start..m.start + d].fill(gamma);
     params[m.start + d..m.start + 2 * d].fill(0.);
+}
+
+pub(super) fn init_ln(params: &mut [f32], m: Mat) {
+    init_ln_scale(params, m, 1.);
 }
 
 pub(super) fn init_linear(params: &mut [f32], m: Mat, seed: &mut u64, scale: f64) {
@@ -86,7 +108,6 @@ impl Model {
         let kinds = s.kinds;
         let d_attn = n.attention;
         let n_heads = n.attn_heads;
-        let d_k = d_attn / n_heads;
         let rows = 1 + states.iter().map(|x| x.entities.len()).max().unwrap_or(0);
         let slots_per_lane = (rows - 1).max(1);
         let stride = s.entity + kinds;
@@ -179,40 +200,125 @@ impl Model {
                 .reshape([b * rows, width])
         };
 
-        // Pre-LN multi-head self-attention + SiLU FFN Transformer blocks.
-        let mask_4d = if rel.blocks.is_empty() {
-            None
-        } else {
-            Some(matrix_on_device(attn_mask, b, rows, &dev).reshape([b, 1, 1, rows]))
-        };
-        let inv_sqrt_dk = 1.0 / (d_k as f32).sqrt();
-        for blk in &rel.blocks {
-            let u = layer_norm(h.clone(), blk.ln1, w);
-            let q = u
-                .clone()
-                .matmul(blk.wq.get(w))
-                .reshape([b, rows, n_heads, d_k])
-                .swap_dims(1, 2);
-            let k = u
-                .clone()
-                .matmul(blk.wk.get(w))
-                .reshape([b, rows, n_heads, d_k])
-                .swap_dims(1, 2);
-            let v = u
-                .matmul(blk.wv.get(w))
-                .reshape([b, rows, n_heads, d_k])
-                .swap_dims(1, 2);
-            let scores = q.matmul(k.swap_dims(2, 3)).mul_scalar(inv_sqrt_dk)
-                + mask_4d.as_ref().unwrap().clone();
-            let attn = softmax(scores, 3)
-                .matmul(v)
-                .swap_dims(1, 2)
-                .reshape([b * rows, d_attn]);
-            h = h + linear(attn, blk.wo, w);
+        // Pre-LN multi-head self-attention + SiLU FFN Transformer blocks (O(N^2)),
+        // or O(N*K) global-conditioned induced-slot cross-attention blocks (Encoder::Latent).
+        if !rel.latent_blocks.is_empty() && rows > 1 {
+            let k_slots = n.attn_heads;
+            let d_slot = n.attention;
+            let inv_sqrt_d = 1.0 / (d_slot as f32).sqrt();
+            let tokens = h.reshape([b, rows, width]);
+            let mut g = tokens.clone().narrow(1, 0, 1).reshape([b, width]);
+            let mut h_e = tokens
+                .narrow(1, 1, slots_per_lane)
+                .reshape([b * slots_per_lane, width]);
+            let mut ent_mask = Vec::with_capacity(b * slots_per_lane);
+            for lane in 0..b {
+                ent_mask.extend_from_slice(&attn_mask[lane * rows + 1..(lane + 1) * rows]);
+            }
+            let mask_3d =
+                matrix_on_device(ent_mask, b, slots_per_lane, &dev).reshape([b, 1, slots_per_lane]);
+            let has_ent = matrix_on_device(
+                states
+                    .iter()
+                    .map(|st| if st.entities.is_empty() { 0. } else { 1. })
+                    .collect(),
+                b,
+                1,
+                &dev,
+            )
+            .reshape([b, 1, 1]);
+            for blk in &rel.latent_blocks {
+                let u_e = layer_norm(h_e.clone(), blk.ln_e, w);
+                let u_g = layer_norm(g.clone(), blk.ln_g, w);
+                let q_slots = linear(u_g, blk.wq, w).reshape([b, k_slots, d_slot]);
+                let k_e = u_e
+                    .clone()
+                    .matmul(blk.wk.get(w))
+                    .reshape([b, slots_per_lane, d_slot]);
+                let v_e = u_e
+                    .clone()
+                    .matmul(blk.wv.get(w))
+                    .reshape([b, slots_per_lane, d_slot]);
+                let attn_in = softmax(
+                    q_slots.matmul(k_e.swap_dims(1, 2)).mul_scalar(inv_sqrt_d) + mask_3d.clone(),
+                    2,
+                );
+                let z = attn_in.matmul(v_e) * has_ent.clone(); // [b, k_slots, d_slot]
+                g = g + linear(z.clone().reshape([b, k_slots * d_slot]), blk.wg_out, w);
 
-            let u2 = layer_norm(h.clone(), blk.ln2, w);
-            let ff = linear(silu(linear(u2, blk.ff1, w)), blk.ff2, w);
-            h = h + ff;
+                let q_e = u_e
+                    .matmul(blk.wrq.get(w))
+                    .reshape([b, slots_per_lane, d_slot]);
+                let k_z = z
+                    .clone()
+                    .reshape([b * k_slots, d_slot])
+                    .matmul(blk.wrk.get(w))
+                    .reshape([b, k_slots, d_slot]);
+                let attn_out = softmax(q_e.matmul(k_z.swap_dims(1, 2)).mul_scalar(inv_sqrt_d), 2);
+                let e_msg = linear(
+                    attn_out.matmul(z).reshape([b * slots_per_lane, d_slot]),
+                    blk.we_out,
+                    w,
+                )
+                .reshape([b, slots_per_lane, width]);
+
+                let film = linear(silu(g.clone()), blk.film, w);
+                let gamma = film
+                    .clone()
+                    .narrow(1, 0, width)
+                    .tanh()
+                    .mul_scalar(0.5)
+                    .add_scalar(1.0)
+                    .reshape([b, 1, width]);
+                let beta = film
+                    .narrow(1, width, width)
+                    .tanh()
+                    .mul_scalar(0.5)
+                    .reshape([b, 1, width]);
+                h_e = h_e + (e_msg * gamma + beta).reshape([b * slots_per_lane, width]);
+
+                let u_e2 = layer_norm(h_e.clone(), blk.ln_ff, w);
+                h_e = h_e + linear(silu(linear(u_e2, blk.ff1, w)), blk.ff2, w);
+            }
+            h = Tensor::cat(
+                vec![
+                    g.reshape([b, 1, width]),
+                    h_e.reshape([b, slots_per_lane, width]),
+                ],
+                1,
+            )
+            .reshape([b * rows, width]);
+        } else if !rel.blocks.is_empty() {
+            let d_k = d_attn / n_heads;
+            let mask_4d = matrix_on_device(attn_mask, b, rows, &dev).reshape([b, 1, 1, rows]);
+            let inv_sqrt_dk = 1.0 / (d_k as f32).sqrt();
+            for blk in &rel.blocks {
+                let u = layer_norm(h.clone(), blk.ln1, w);
+                let q = u
+                    .clone()
+                    .matmul(blk.wq.get(w))
+                    .reshape([b, rows, n_heads, d_k])
+                    .swap_dims(1, 2);
+                let k = u
+                    .clone()
+                    .matmul(blk.wk.get(w))
+                    .reshape([b, rows, n_heads, d_k])
+                    .swap_dims(1, 2);
+                let v = u
+                    .matmul(blk.wv.get(w))
+                    .reshape([b, rows, n_heads, d_k])
+                    .swap_dims(1, 2);
+                let scores = q.matmul(k.swap_dims(2, 3)).mul_scalar(inv_sqrt_dk) + mask_4d.clone();
+                let attn = softmax(scores, 3)
+                    .matmul(v)
+                    .swap_dims(1, 2)
+                    .reshape([b * rows, d_attn]);
+                h = h + linear(attn, blk.wo, w);
+
+                let u2 = layer_norm(h.clone(), blk.ln2, w);
+                let ff = linear(silu(linear(u2, blk.ff1, w)), blk.ff2, w);
+                h = h + ff;
+            }
         }
 
         let all = layer_norm(h, rel.ln_out, w);
