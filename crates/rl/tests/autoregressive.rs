@@ -913,3 +913,62 @@ fn relational_encoder_film_transformer_separate_critic_and_checkpoints() -> Resu
     );
     Ok(())
 }
+
+#[test]
+fn force_batch_temperature_and_optim_schedule() -> Result<()> {
+    use rl::train::schedule::ScalarSchedule;
+    let p = Pick::default();
+    let q = Pick { extra: true, ..p };
+    let rev = Pick { reverse: true, ..p };
+    let m = model(Encoder::Relational);
+    let states = [p.observe(), q.observe(), rev.observe()];
+    let providers = [p, q, rev];
+    let mut rngs = [11, 22, 33];
+    let sampled = m.sample_batch(&states, &providers, &mut rngs, false)?;
+    let paths: Vec<Vec<Token>> = sampled.iter().map(Trace::tokens).collect();
+    let forced = m.force_batch(&states, &providers, &paths)?;
+    assert_eq!(sampled, forced);
+
+    let mut rngs_t1 = [11, 22, 33];
+    let t1 = m.sample_batch_with_temperature(&states, &providers, &mut rngs_t1, 1.0)?;
+    assert_eq!(sampled, t1);
+    assert_eq!(rngs, rngs_t1);
+
+    let mut rngs_hot = [11, 22, 33];
+    let hot = m.sample_batch_with_temperature(&states, &providers, &mut rngs_hot, 4.0)?;
+    for tr in &hot {
+        tr.check()?;
+    }
+    assert!(
+        m.sample_batch_with_temperature(&states, &providers, &mut rngs_hot, 0.0)
+            .is_err()
+    );
+
+    let base = Optim::default();
+    let sched = OptimSchedule {
+        lr: Some(ScalarSchedule::Cosine {
+            start: 0.002,
+            end: 0.0002,
+            warmup: 2,
+            steps: 10,
+        }),
+        entropy: Some(ScalarSchedule::Linear {
+            start: 0.004,
+            end: 0.0,
+            steps: 10,
+        }),
+        clip: Some(ScalarSchedule::Step {
+            initial: 0.2,
+            factor: 0.5,
+            every: 5,
+        }),
+    };
+    sched.validate(base)?;
+    close(sched.at(base, 0)?.lr, 0.001, 1e-12);
+    close(sched.at(base, 1)?.lr, 0.002, 1e-12);
+    close(sched.at(base, 10)?.lr, 0.0002, 1e-12);
+    close(sched.at(base, 5)?.entropy, 0.002, 1e-12);
+    close(sched.at(base, 10)?.entropy, 0.0, 1e-12);
+    close(sched.at(base, 5)?.clip.unwrap(), 0.1, 1e-12);
+    Ok(())
+}

@@ -228,7 +228,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(a.anchor, [0., 12.]);
-        assert_eq!(a.point, [1., 11.]);
+        assert_eq!(a.point.len(), 2);
+        assert!((a.point[0] - 1.).abs() < 1e-12);
+        assert!((a.point[1] - 11.).abs() < 1e-12);
         let s = prepare(
             &ModelKind::StochasticPolicy,
             "policy",

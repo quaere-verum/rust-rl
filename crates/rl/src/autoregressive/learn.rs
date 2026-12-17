@@ -66,6 +66,55 @@ impl Default for Optim {
         }
     }
 }
+
+/// Optional per-update annealing schedules for `Optim` hyperparameters.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OptimSchedule {
+    pub lr: Option<crate::train::schedule::ScalarSchedule>,
+    pub entropy: Option<crate::train::schedule::ScalarSchedule>,
+    pub clip: Option<crate::train::schedule::ScalarSchedule>,
+}
+impl OptimSchedule {
+    pub fn validate(&self, base: Optim) -> Result<()> {
+        base.validate()?;
+        for s in [&self.lr, &self.entropy, &self.clip].into_iter().flatten() {
+            s.validate()?;
+        }
+        let mut check = vec![0u64];
+        for s in [&self.lr, &self.entropy, &self.clip].into_iter().flatten() {
+            match *s {
+                crate::train::schedule::ScalarSchedule::Constant(_) => {}
+                crate::train::schedule::ScalarSchedule::Linear { steps, .. } => check.push(steps),
+                crate::train::schedule::ScalarSchedule::Cosine { warmup, steps, .. } => {
+                    if warmup > 0 {
+                        check.push(warmup - 1);
+                        check.push(warmup);
+                    }
+                    check.push(steps);
+                }
+                crate::train::schedule::ScalarSchedule::Step { every, .. } => check.push(every),
+            }
+        }
+        for step in check {
+            self.at(base, step)?;
+        }
+        Ok(())
+    }
+    pub fn at(&self, mut base: Optim, step: u64) -> Result<Optim> {
+        if let Some(s) = &self.lr {
+            base.lr = s.value_at(step)?;
+        }
+        if let Some(s) = &self.entropy {
+            base.entropy = s.value_at(step)?;
+        }
+        if let Some(s) = &self.clip {
+            base.clip = Some(s.value_at(step)?);
+        }
+        base.validate()?;
+        Ok(base)
+    }
+}
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Counts {
     pub actor: usize,
@@ -766,6 +815,7 @@ impl Checkpoint for Model {
 enum Selection<'a> {
     Greedy,
     Draw(&'a mut [u64]),
+    DrawTemp(&'a mut [u64], f64),
     Force(&'a [Vec<Token>], bool),
     /// Borrow recorded traces directly without cloning states or candidate vectors.
     Recorded(&'a [&'a Trace], bool),
@@ -1040,6 +1090,13 @@ impl Model {
                 ) {
                     logits[i].push(probabilities.clone());
                 }
+                if let Selection::DrawTemp(_, temp) = selection
+                    && temp != 1.
+                {
+                    for x in &mut probabilities {
+                        *x /= temp;
+                    }
+                }
                 let mut best = 0;
                 for j in 1..n {
                     if probabilities[j] > probabilities[best] {
@@ -1059,7 +1116,7 @@ impl Model {
                 }
                 let chosen = match &mut selection {
                     Selection::Greedy => best,
-                    Selection::Draw(rng) => {
+                    Selection::Draw(rng) | Selection::DrawTemp(rng, _) => {
                         if n == 1 {
                             0
                         } else {
@@ -1166,6 +1223,62 @@ impl Model {
         )?;
         rngs.copy_from_slice(&pending);
         Ok(out.traces)
+    }
+    /// Sample a batch with softmax temperature scaling (evaluation/decoding helper).
+    /// `temperature == 1.0` matches `sample_batch` identically.
+    pub fn sample_batch_with_temperature<P: Provider>(
+        &self,
+        states: &[State],
+        providers: &[P],
+        rngs: &mut [u64],
+        temperature: f64,
+    ) -> Result<Vec<Trace>> {
+        ensure(
+            states.len() == rngs.len() && temperature.is_finite() && temperature > 0.,
+            "wrong random stream count or non-positive temperature",
+        )?;
+        let mut pending = rngs.to_vec();
+        let selection = if temperature == 1. {
+            Selection::Draw(&mut pending)
+        } else {
+            Selection::DrawTemp(&mut pending, temperature)
+        };
+        let out = self.forward(
+            &states.iter().collect::<Vec<_>>(),
+            &providers
+                .iter()
+                .map(|p| p as &dyn Provider)
+                .collect::<Vec<_>>(),
+            selection,
+            &vec_on(&self.params, &infer_device()),
+            false,
+            true,
+        )?;
+        rngs.copy_from_slice(&pending);
+        Ok(out.traces)
+    }
+    /// Force recorded action paths through a single batched forward pass,
+    /// preserving the exact per-lane floating-point rounding of `sample_batch`.
+    pub fn force_batch<P: Provider>(
+        &self,
+        states: &[State],
+        providers: &[P],
+        paths: &[Vec<Token>],
+    ) -> Result<Vec<Trace>> {
+        ensure(states.len() == paths.len(), "wrong forced path count")?;
+        Ok(self
+            .forward(
+                &states.iter().collect::<Vec<_>>(),
+                &providers
+                    .iter()
+                    .map(|p| p as &dyn Provider)
+                    .collect::<Vec<_>>(),
+                Selection::Force(paths, false),
+                &vec_on(&self.params, &infer_device()),
+                false,
+                true,
+            )?
+            .traces)
     }
     pub fn sample(
         &self,
