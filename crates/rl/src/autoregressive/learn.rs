@@ -1,7 +1,13 @@
 use super::*;
 mod evidence;
+mod multitask;
+mod popart;
+mod probes;
 mod relational;
 pub use evidence::*;
+pub use multitask::*;
+pub use popart::*;
+pub use probes::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum Encoder {
     #[default]
@@ -22,6 +28,63 @@ fn default_attn_heads() -> usize {
 fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Reduction {
+    /// Sum over all decisions, divide by episode count (Frontier 0.16/0.17 default).
+    #[default]
+    Episode,
+    /// Sum over all decisions, divide by total decision count.
+    Decision,
+    /// Average decisions within each episode first, then average across episodes.
+    MeanEpisodeDecision,
+}
+fn is_default_reduction(r: &Reduction) -> bool {
+    *r == Reduction::Episode
+}
+/// Optional per-head entropy-coefficient overrides (replaces `Optim::entropy`
+/// for any head key present).
+pub type HeadEntropy = std::collections::BTreeMap<u16, f64>;
+/// Optional per-head behavior-policy exploration controls (epsilon-uniform
+/// mixture over legal choices and/or temperature scaling). Recorded traces store
+/// the exact behavior probabilities and joint log-likelihoods.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ExploreMix {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub epsilon: std::collections::BTreeMap<u16, f64>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub temperature: std::collections::BTreeMap<u16, f64>,
+}
+impl ExploreMix {
+    pub fn is_identity(&self) -> bool {
+        self.epsilon.values().all(|&e| e == 0.) && self.temperature.values().all(|&t| t == 1.)
+    }
+    pub fn validate(&self) -> Result<()> {
+        ensure(
+            self.epsilon
+                .values()
+                .all(|&e| e.is_finite() && (0.0..=1.0).contains(&e))
+                && self.temperature.values().all(|&t| t.is_finite() && t > 0.),
+            "invalid exploration mixture parameters",
+        )
+    }
+}
+#[derive(Clone, Copy, Debug)]
+pub(super) struct GradMask {
+    pub actor_ppo: bool,
+    pub entropy: bool,
+    pub critic: bool,
+}
+impl GradMask {
+    pub const ALL: Self = Self {
+        actor_ppo: true,
+        entropy: true,
+        critic: true,
+    };
+}
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Network {
@@ -33,6 +96,14 @@ pub struct Network {
     #[serde(default = "default_attn_heads")]
     pub attn_heads: usize,
     pub head: usize,
+    /// Optional independent critic hidden width in `Encoder::Relational` / `Latent`
+    /// (defaults to `head` when `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub critic_width: Option<usize>,
+    /// Optional critic MLP depth in `Encoder::Relational` / `Latent` (1 = single
+    /// hidden layer; >= 2 appends Pre-LN SiLU residual layers). Defaults to 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub critic_depth: Option<usize>,
     /// Use masked per-kind mean pooling in `Encoder::Relational` / `Latent`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pool_by_kind: bool,
@@ -56,6 +127,8 @@ impl Default for Network {
             attention: 8,
             attn_heads: 4,
             head: 12,
+            critic_width: None,
+            critic_depth: None,
             pool_by_kind: false,
             spatial_cols: None,
             passive_kind_mask: 0,
@@ -71,6 +144,22 @@ pub struct Optim {
     pub critic: f64,
     pub max_grad: f64,
     pub normalize: bool,
+    /// AdamW-style decoupled weight decay (`p -= lr * weight_decay * p`).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub weight_decay: f64,
+    /// Regenerative decoupled regularization toward `init_params`
+    /// (`p -= lr * l2_init * (p - p0)`).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub l2_init: f64,
+    /// Also apply `weight_decay` / `l2_init` to biases and LayerNorm parameters.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub decay_norm_bias: bool,
+    /// Centered quadratic penalty on non-singleton pre-softmax logits (`0.5 * c * sum((s - mean)^2)`).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub logit_l2: f64,
+    /// Reduction convention across decisions and episodes in frozen updates.
+    #[serde(default, skip_serializing_if = "is_default_reduction")]
+    pub reduction: Reduction,
 }
 impl Default for Optim {
     fn default() -> Self {
@@ -81,6 +170,11 @@ impl Default for Optim {
             critic: 0.5,
             max_grad: 1.,
             normalize: false,
+            weight_decay: 0.,
+            l2_init: 0.,
+            decay_norm_bias: false,
+            logit_l2: 0.,
+            reduction: Reduction::Episode,
         }
     }
 }
@@ -189,12 +283,26 @@ use burn::tensor::{Device, Int, Tensor, TensorData, activation::softmax};
 use std::{
     borrow::Cow,
     sync::{
-        Mutex,
+        Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
 };
 const ALGORITHM: &str = "autoregressive-actor-critic/v1";
 const BLOCK: usize = 32;
+
+/// Number of worker threads for internal parallel gradient chunking.
+/// Honors `RUST_RL_THREADS` (clamped to `1..=available_parallelism()`) when set.
+pub fn worker_threads() -> usize {
+    static THREADS: OnceLock<usize> = OnceLock::new();
+    *THREADS.get_or_init(|| {
+        let avail = std::thread::available_parallelism().map_or(1, |n| n.get());
+        std::env::var("RUST_RL_THREADS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .map_or(avail, |n| n.min(avail))
+    })
+}
 
 /// The RNG word is caller owned. One stream per lane makes batching independent
 /// of the other lanes' branch lengths. Singleton arguments consume no draw.
@@ -223,6 +331,10 @@ pub struct Model {
     context: Option<PriorHeads>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     separate: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    init_params: Option<Vec<f32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    popart: Option<PopArt>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -265,8 +377,17 @@ struct Layout {
     duplicate: usize,
 }
 impl Layout {
-    fn new(s: &Schema, n: Network, priors: Option<&PriorHeads>) -> Result<Self> {
+    fn new(
+        s: &Schema,
+        n: Network,
+        priors: Option<&PriorHeads>,
+        popart_tasks: usize,
+    ) -> Result<Self> {
         s.validate()?;
+        ensure(
+            (1..=256).contains(&popart_tasks),
+            "invalid PopArt task count",
+        )?;
         let prior_rows = if let Some(p) = priors {
             ensure(
                 !p.heads.is_empty()
@@ -281,11 +402,14 @@ impl Layout {
         } else {
             0
         };
+        let cw = n.critic_width.unwrap_or(n.head);
+        let cd = n.critic_depth.unwrap_or(1);
         ensure(
-            [n.width, n.head, n.attention]
+            [n.width, n.head, n.attention, cw]
                 .iter()
                 .all(|d| (1..=1024).contains(d))
-                && n.depth <= 64,
+                && n.depth <= 64
+                && (1..=8).contains(&cd),
             "invalid network dimensions",
         )?;
         let mut end = 0;
@@ -376,9 +500,11 @@ impl Layout {
             };
             let fusion = add(fusion_in, h);
             let ln_ctx = add(2, h);
-            let critic_hidden = add(h + 1, h);
+            let critic_hidden = add(h + 1, cw);
+            let critic_extra: Vec<(Mat, Mat)> =
+                (1..cd).map(|_| (add(2, cw), add(cw + 1, cw))).collect();
             let encoder_end = critic_hidden.start;
-            let critic = add(h + 1, 1);
+            let critic = add(cw + 1, popart_tasks);
             let keys = add(s.candidate + w + s.heads + 1, h);
             let ln_k = add(2, h);
             let query = add(s.heads, h);
@@ -395,6 +521,7 @@ impl Layout {
                 ln_out,
                 ln_ctx,
                 critic_hidden,
+                critic_extra,
                 ln_k,
                 ln_q,
                 ln_rec,
@@ -420,7 +547,7 @@ impl Layout {
             let attention = (n.encoder == Encoder::Attention)
                 .then(|| [add(w, n.attention), add(w, n.attention), add(w, w)]);
             let fusion = add((s.kinds + 1) * (w + 1), h);
-            let critic = add(h + 1, 1);
+            let critic = add(h + 1, popart_tasks);
             let encoder_end = critic.start;
             let keys = add(s.candidate + w + s.heads, h);
             let query = add(s.heads, h);
@@ -521,6 +648,13 @@ impl Layout {
             relational::init_linear(&mut params, self.fusion, &mut seed, 1.);
             relational::init_ln(&mut params, rel.ln_ctx);
             relational::init_linear(&mut params, rel.critic_hidden, &mut seed, 1.);
+            if !rel.critic_extra.is_empty() {
+                let c_scale = 1. / (2. * rel.critic_extra.len() as f64).sqrt();
+                for &(ln, lin) in &rel.critic_extra {
+                    relational::init_ln(&mut params, ln);
+                    relational::init_linear(&mut params, lin, &mut seed, c_scale);
+                }
+            }
             relational::init_linear(&mut params, self.critic, &mut seed, 0.25);
             relational::init_linear(&mut params, self.keys, &mut seed, 1.);
             relational::init_ln_scale(&mut params, rel.ln_k, 0.5);
@@ -575,6 +709,8 @@ struct Encoded {
     global: Tensor<2>,
     entities: Tensor<2>,
     value: Tensor<1>,
+    /// Present when PopArt uses `num_tasks > 1` (`[b, num_tasks]`).
+    value_cols: Option<Tensor<2>>,
     slots: Vec<Vec<(u64, i32)>>,
     /// Parallel to `entities` rows when `Network::spatial_cols` is set; empty otherwise.
     positions: Vec<Option<[f32; 2]>>,
@@ -594,7 +730,7 @@ fn filled_on(rows: usize, cols: usize, v: f32, dev: &Device) -> Tensor<2> {
 }
 impl Model {
     pub fn new(schema: Schema, network: Network, seed: u64) -> Result<Self> {
-        let layout = Layout::new(&schema, network, None)?;
+        let layout = Layout::new(&schema, network, None, 1)?;
         let params = layout.initialize(seed);
         Ok(Self {
             version: VERSION,
@@ -608,7 +744,67 @@ impl Model {
             direct: None,
             context: None,
             separate: false,
+            init_params: None,
+            popart: None,
         })
+    }
+    /// Enable PopArt adaptive value normalization (Hessel et al., 2019).
+    /// Must be called on a fresh model before adding prior/separate suffixes.
+    pub fn with_popart(
+        mut self,
+        num_tasks: usize,
+        beta: f64,
+        sigma_min: f64,
+        seed: u64,
+    ) -> Result<Self> {
+        self.validate()?;
+        ensure(
+            self.unexpanded() && self.priors.is_none() && self.popart.is_none(),
+            "configure PopArt once on a fresh model",
+        )?;
+        self.popart = Some(PopArt::new(num_tasks, beta, sigma_min)?);
+        let layout = Layout::new(&self.schema, self.network, None, num_tasks)?;
+        self.params = layout.initialize(seed);
+        self.m = vec![0.; self.params.len()];
+        self.v = vec![0.; self.params.len()];
+        self.init_params = None;
+        Ok(self)
+    }
+    /// Snapshot the current parameters as the regenerative-regularization anchor `theta_0`.
+    pub fn capture_init(&mut self) {
+        self.init_params = Some(self.params.clone());
+    }
+    pub fn init_params(&self) -> Option<&[f32]> {
+        self.init_params.as_deref()
+    }
+    pub fn set_init_params(&mut self, params: Vec<f32>) -> Result<()> {
+        ensure(
+            params.len() == self.params.len() && params.iter().all(|x| x.is_finite()),
+            "invalid init_params snapshot",
+        )?;
+        self.init_params = Some(params);
+        Ok(())
+    }
+    pub fn popart(&self) -> Option<&PopArt> {
+        self.popart.as_ref()
+    }
+    pub fn unnorm_value(&self, task: usize, raw: f64) -> f64 {
+        self.popart
+            .as_ref()
+            .map_or(raw, |pa| pa.unnormalize(task, raw))
+    }
+    /// Update PopArt moments for `task` and rescale the corresponding critic
+    /// output column so unnormalized predictions are preserved.
+    pub fn update_popart(&mut self, task: usize, targets: &[f64]) -> Result<()> {
+        let l = self.layout()?;
+        let Some(pa) = &mut self.popart else {
+            return Ok(());
+        };
+        let in_dim = l.critic.rows - 1;
+        let slice =
+            &mut self.params[l.critic.start..l.critic.start + l.critic.rows * l.critic.cols];
+        pa.update_and_preserve(task, targets, slice, in_dim)?;
+        self.validate()
     }
     /// Start selected heads at their exact candidate-bias distribution.
     /// Added zero-initialized weights learn both a prefix-conditioned residual
@@ -626,6 +822,9 @@ impl Model {
         self.params.resize(total, 0.);
         self.m.resize(total, 0.);
         self.v.resize(total, 0.);
+        if let Some(p0) = &mut self.init_params {
+            p0.resize(total, 0.);
+        }
         Ok(self)
     }
     /// Configured heads in ascending order, with gain (empty, 1 for legacy).
@@ -653,12 +852,19 @@ impl Model {
     }
     pub fn validate(&self) -> Result<()> {
         let total = self.layout()?.counts.total;
+        if let Some(pa) = &self.popart {
+            pa.validate()?;
+        }
         ensure(
             self.version == VERSION
                 && [self.params.len(), self.m.len(), self.v.len()] == [total; 3]
                 && self.params.iter().all(|x| x.is_finite())
                 && self.m.iter().all(|x| x.is_finite())
-                && self.v.iter().all(|x| x.is_finite() && *x >= 0.),
+                && self.v.iter().all(|x| x.is_finite() && *x >= 0.)
+                && self
+                    .init_params
+                    .as_ref()
+                    .is_none_or(|p| p.len() == total && p.iter().all(|x| x.is_finite())),
             "malformed network or optimizer checkpoint",
         )
     }
@@ -680,8 +886,10 @@ impl Model {
                 0,
             );
             let original = encoded.value;
+            let original_cols = encoded.value_cols;
             encoded = self.encode_once(states, l, &actor, trusted)?;
             encoded.value = original;
+            encoded.value_cols = original_cols;
         }
         Ok(encoded)
     }
@@ -796,32 +1004,47 @@ impl Model {
         )
         .matmul(l.fusion.get(w))
         .tanh();
-        let value = Tensor::cat(vec![context.clone(), filled_on(b, 1, 1., &dev)], 1)
-            .matmul(l.critic.get(w))
-            .reshape([b]);
+        let value_raw = Tensor::cat(vec![context.clone(), filled_on(b, 1, 1., &dev)], 1)
+            .matmul(l.critic.get(w));
+        let (value, value_cols) = if l.critic.cols > 1 {
+            (
+                value_raw.clone().narrow(1, 0, 1).reshape([b]),
+                Some(value_raw),
+            )
+        } else {
+            (value_raw.reshape([b]), None)
+        };
         Ok(Encoded {
             global: context,
             entities: Tensor::cat(vec![all, filled_on(1, width, 0., &dev)], 0),
             value,
+            value_cols,
             slots,
             positions: vec![],
         })
     }
     pub fn value(&self, state: &State) -> Result<f64> {
+        self.value_task(state, 0)
+    }
+    pub fn value_task(&self, state: &State, task: usize) -> Result<f64> {
         let layout = self.layout()?;
         ensure(
             layout.counts.total == self.params.len(),
             "network parameter mismatch",
         )?;
-        Ok(self
-            .encode(
-                &[state],
-                &layout,
-                &vec_on(&self.params, &infer_device()),
-                false,
-            )?
-            .value
-            .into_scalar::<f32>() as f64)
+        let enc = self.encode(
+            &[state],
+            &layout,
+            &vec_on(&self.params, &infer_device()),
+            false,
+        )?;
+        let raw = if let Some(cols) = enc.value_cols {
+            let k = self.popart.as_ref().map_or(0, |p| p.task_index(task));
+            cols.narrow(1, k, 1).into_scalar::<f32>() as f64
+        } else {
+            enc.value.into_scalar::<f32>() as f64
+        };
+        Ok(self.unnorm_value(task, raw))
     }
 }
 impl Checkpoint for Model {
@@ -839,7 +1062,9 @@ impl Checkpoint for Model {
                 && next.priors == self.priors
                 && next.context == self.context
                 && next.direct == self.direct
-                && next.separate == self.separate,
+                && next.separate == self.separate
+                && next.popart.as_ref().map(|p| p.num_tasks)
+                    == self.popart.as_ref().map(|p| p.num_tasks),
             "incompatible checkpoint binding",
         )?;
         *self = next;
@@ -851,6 +1076,7 @@ enum Selection<'a> {
     Greedy,
     Draw(&'a mut [u64]),
     DrawTemp(&'a mut [u64], f64),
+    DrawExplore(&'a mut [u64], &'a ExploreMix),
     Force(&'a [Vec<Token>], bool),
     /// Borrow recorded traces directly without cloning states or candidate vectors.
     Recorded(&'a [&'a Trace], bool),
@@ -862,6 +1088,20 @@ impl Model {
         &self,
         states: &[&State],
         providers: &[&dyn Provider],
+        selection: Selection<'_>,
+        w: &Tensor<1>,
+        trusted: bool,
+        store_trace: bool,
+    ) -> Result<Forward> {
+        self.forward_with_tasks(states, providers, None, selection, w, trusted, store_trace)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_with_tasks(
+        &self,
+        states: &[&State],
+        providers: &[&dyn Provider],
+        task_ids: Option<&[usize]>,
         mut selection: Selection<'_>,
         w: &Tensor<1>,
         trusted: bool,
@@ -869,6 +1109,9 @@ impl Model {
     ) -> Result<Forward> {
         let dev = w.device();
         let b = states.len();
+        if let Some(ts) = task_ids {
+            ensure(ts.len() == b, "task id count mismatch")?;
+        }
         if !matches!(selection, Selection::Recorded(..)) {
             ensure(
                 b == providers.len() && providers.iter().all(|p| p.schema() == self.schema),
@@ -881,13 +1124,27 @@ impl Model {
             "network parameter mismatch",
         )?;
         let encoded = self.encode(states, &l, w, trusted)?;
-        let values = to_vec(encoded.value.clone())?;
+        let selected_values = if let Some(cols) = encoded.value_cols {
+            let n_tasks = cols.dims()[1];
+            let flat = cols.reshape([b * n_tasks]);
+            let pick: Vec<i32> = (0..b)
+                .map(|i| {
+                    let k = task_ids.map_or(0, |ts| ts[i]).min(n_tasks - 1);
+                    (i * n_tasks + k) as i32
+                })
+                .collect();
+            flat.select(0, indices_on(pick, &dev))
+        } else {
+            encoded.value
+        };
+        let values = to_vec(selected_values.clone())?;
         let mut traces = (0..b)
             .map(|i| {
                 let revision = match &selection {
                     Selection::Recorded(recs, _) => recs[i].revision,
                     _ => providers[i].revision(),
                 };
+                let task = task_ids.map_or(0, |ts| ts[i]);
                 Trace {
                     schema: self.schema.clone(),
                     revision,
@@ -901,7 +1158,7 @@ impl Model {
                     },
                     choices: vec![],
                     log_prob: 0.,
-                    value: values[i] as f64,
+                    value: self.unnorm_value(task, values[i] as f64),
                 }
             })
             .collect::<Vec<_>>();
@@ -1165,7 +1422,16 @@ impl Model {
                 ) {
                     logits[i].push(probabilities.clone());
                 }
+                let head_id = candidates[0].token.head;
                 if let Selection::DrawTemp(_, temp) = selection
+                    && temp != 1.
+                {
+                    for x in &mut probabilities {
+                        *x /= temp;
+                    }
+                } else if let Selection::DrawExplore(_, mix) = selection
+                    && n > 1
+                    && let Some(&temp) = mix.temperature.get(&head_id)
                     && temp != 1.
                 {
                     for x in &mut probabilities {
@@ -1187,11 +1453,26 @@ impl Model {
                 ensure(sum.is_finite() && sum > 0., "nonfinite logits")?;
                 for x in &mut probabilities {
                     *x /= sum;
+                }
+                if let Selection::DrawExplore(_, mix) = selection
+                    && n > 1
+                    && let Some(&eps) = mix.epsilon.get(&head_id)
+                    && eps > 0.
+                {
+                    let u = eps / n as f64;
+                    let keep = 1. - eps;
+                    for x in &mut probabilities {
+                        *x = keep * (*x) + u;
+                    }
+                }
+                for x in &probabilities {
                     ensure(*x > 0., "categorical probability underflow")?;
                 }
                 let chosen = match &mut selection {
                     Selection::Greedy => best,
-                    Selection::Draw(rng) | Selection::DrawTemp(rng, _) => {
+                    Selection::Draw(rng)
+                    | Selection::DrawTemp(rng, _)
+                    | Selection::DrawExplore(rng, _) => {
                         if n == 1 {
                             0
                         } else {
@@ -1271,7 +1552,7 @@ impl Model {
             }
         }
         Ok(Forward {
-            values: encoded.value,
+            values: selected_values,
             stages,
             logits,
             traces,
@@ -1330,6 +1611,45 @@ impl Model {
                 .iter()
                 .map(|p| p as &dyn Provider)
                 .collect::<Vec<_>>(),
+            selection,
+            &vec_on(&self.params, &infer_device()),
+            false,
+            true,
+        )?;
+        rngs.copy_from_slice(&pending);
+        Ok(out.traces)
+    }
+    /// Sample a batch with optional per-head exploration mixture / temperature
+    /// and optional per-lane PopArt task IDs. Recorded `probabilities` and
+    /// `log_prob` store the exact behavior distribution.
+    pub fn sample_batch_with_options<P: Provider>(
+        &self,
+        states: &[State],
+        providers: &[P],
+        rngs: &mut [u64],
+        greedy: bool,
+        explore: Option<&ExploreMix>,
+        task_ids: Option<&[usize]>,
+    ) -> Result<Vec<Trace>> {
+        ensure(states.len() == rngs.len(), "wrong random stream count")?;
+        if let Some(m) = explore {
+            m.validate()?;
+        }
+        let mut pending = rngs.to_vec();
+        let selection = if greedy {
+            Selection::Greedy
+        } else if let Some(m) = explore.filter(|m| !m.is_identity()) {
+            Selection::DrawExplore(&mut pending, m)
+        } else {
+            Selection::Draw(&mut pending)
+        };
+        let out = self.forward_with_tasks(
+            &states.iter().collect::<Vec<_>>(),
+            &providers
+                .iter()
+                .map(|p| p as &dyn Provider)
+                .collect::<Vec<_>>(),
+            task_ids,
             selection,
             &vec_on(&self.params, &infer_device()),
             false,
@@ -1407,6 +1727,17 @@ impl Model {
         trusted: bool,
         store_trace: bool,
     ) -> Result<Forward> {
+        self.replay_with_tasks(traces, None, w, capture, trusted, store_trace)
+    }
+    fn replay_with_tasks(
+        &self,
+        traces: &[&Trace],
+        task_ids: Option<&[usize]>,
+        w: &Tensor<1>,
+        capture: bool,
+        trusted: bool,
+        store_trace: bool,
+    ) -> Result<Forward> {
         if !trusted {
             for t in traces {
                 t.check()?;
@@ -1416,9 +1747,10 @@ impl Model {
             traces.iter().all(|t| t.schema == self.schema),
             "lane count or schema mismatch",
         )?;
-        self.forward(
+        self.forward_with_tasks(
             &traces.iter().map(|t| &t.state).collect::<Vec<_>>(),
             &[],
+            task_ids,
             Selection::Recorded(traces, capture),
             w,
             trusted,
@@ -1459,6 +1791,12 @@ impl Optim {
                 && self.entropy >= 0.
                 && self.critic.is_finite()
                 && self.critic >= 0.
+                && self.weight_decay.is_finite()
+                && self.weight_decay >= 0.
+                && self.l2_init.is_finite()
+                && self.l2_init >= 0.
+                && self.logit_l2.is_finite()
+                && self.logit_l2 >= 0.
                 && self.clip.is_none_or(|x| x > 0. && x < 1.),
             "invalid optimizer configuration",
         )
@@ -1468,6 +1806,8 @@ struct Row<'a> {
     behavior: &'a Trace,
     target: Option<Target>,
     score: Option<(f64, Option<usize>)>,
+    weight: f64,
+    task: usize,
 }
 struct Objective {
     stats: Stats,
@@ -1551,26 +1891,41 @@ impl Objective {
             entry.score_grad += h.score_grad;
         }
     }
+    #[allow(clippy::too_many_arguments)]
     fn accumulate(
         &mut self,
         model: &Model,
         rows: &[Row<'_>],
         opt: Optim,
+        head_entropy: Option<&HeadEntropy>,
+        grad_mask: GradMask,
         trusted: bool,
     ) -> Result<()> {
         let layout = model.layout()?;
         let (priors, gain) = model.prior_heads();
         let w = vector(&model.params).require_grad();
-        let evaluated = model.replay(
+        let task_ids: Option<Vec<usize>> = model
+            .popart
+            .is_some()
+            .then(|| rows.iter().map(|r| r.task).collect());
+        let capture_logits = opt.logit_l2 > 0. && grad_mask.entropy;
+        let evaluated = model.replay_with_tasks(
             &rows.iter().map(|r| r.behavior).collect::<Vec<_>>(),
+            task_ids.as_deref(),
             &w,
+            capture_logits,
             trusted,
             false,
         )?;
+        let raw_vals = if model.popart.is_some() {
+            Some(to_vec(evaluated.values.clone())?)
+        } else {
+            None
+        };
         let mut dvalues = Vec::with_capacity(rows.len());
         let mut stages = vec![vec![]; evaluated.stages.len()];
         let stats = &mut self.stats;
-        for (r, new) in rows.iter().zip(&evaluated.traces) {
+        for (row_idx, (r, new)) in rows.iter().zip(&evaluated.traces).enumerate() {
             let old = r.behavior;
             let log_ratio = new.log_prob - old.log_prob;
             let ratio = log_ratio.exp();
@@ -1579,20 +1934,37 @@ impl Objective {
             stats.ratio_max = stats.ratio_max.max(ratio);
             stats.nll -= new.log_prob;
             stats.approx_kl += ratio - 1. - log_ratio;
+            let rw = r.weight;
             let (dlog, dvalue) = if let Some((weight, _)) = r.score {
-                (weight, 0.)
+                (weight * rw, 0.)
             } else if let Some(target) = &r.target {
-                let (actor, dlog, outside) = clip_terms(ratio, target.advantage, opt.clip);
-                let error = new.value - target.target;
-                self.value_samples.push((target.target, error));
+                let (actor, dlog_raw, outside) = clip_terms(ratio, target.advantage, opt.clip);
+                let unnorm_err = new.value - target.target;
+                self.value_samples.push((target.target, unnorm_err));
                 stats.clipped += f64::from(outside);
-                stats.suppressed += f64::from(outside && dlog == 0. && target.advantage != 0.);
-                stats.value_error += error * error;
-                stats.loss += actor + 0.5 * opt.critic * error * error;
-                (dlog, opt.critic * error)
+                stats.suppressed += f64::from(outside && dlog_raw == 0. && target.advantage != 0.);
+                stats.value_error += unnorm_err * unnorm_err;
+                let norm_err = if let (Some(pa), Some(rv)) = (&model.popart, &raw_vals) {
+                    f64::from(rv[row_idx]) - pa.normalize(r.task, target.target)
+                } else {
+                    unnorm_err
+                };
+                stats.loss += rw * (actor + 0.5 * opt.critic * norm_err * norm_err);
+                (
+                    if grad_mask.actor_ppo {
+                        dlog_raw * rw
+                    } else {
+                        0.
+                    },
+                    if grad_mask.critic {
+                        opt.critic * norm_err * rw
+                    } else {
+                        0.
+                    },
+                )
             } else {
-                stats.loss -= new.log_prob;
-                (-1., 0.)
+                stats.loss -= rw * new.log_prob;
+                (if grad_mask.actor_ppo { -rw } else { 0. }, 0.)
             };
             dvalues.push(dvalue as f32);
             for (k, c) in new.choices.iter().enumerate() {
@@ -1621,23 +1993,36 @@ impl Objective {
                 let entropy = -p.iter().map(|x| x * x.ln()).sum::<f64>();
                 h.entropy += entropy;
                 h.relative_entropy += entropy / (p.len() as f64).ln();
-                // At a recorded prefix this is exact conditional KL. Averaging over
-                // recorded prefixes estimates a quantity under the behavior law.
                 h.kl += orig
                     .probabilities
                     .iter()
                     .zip(p)
                     .map(|(x, y)| x * (x / y).ln())
                     .sum::<f64>();
-                stats.loss -= opt.entropy * entropy;
+                let ent_coef = if grad_mask.entropy {
+                    head_entropy
+                        .and_then(|m| m.get(&head).copied())
+                        .unwrap_or(opt.entropy)
+                } else {
+                    0.
+                };
+                stats.loss -= rw * ent_coef * entropy;
+                let logit_row = capture_logits.then(|| &evaluated.logits[row_idx][k]);
+                let logit_mean =
+                    logit_row.map_or(0., |lg| lg.iter().sum::<f64>() / lg.len() as f64);
                 let offset_start = priors
                     .binary_search(&head)
                     .ok()
                     .map(|r| layout.offsets.start + r * layout.offsets.cols);
                 for (j, &prob) in p.iter().enumerate() {
                     let score = dlog * (f64::from(j == c.chosen) - prob);
-                    let regularizer = opt.entropy * prob * (prob.ln() + entropy);
-                    let ds = score + regularizer;
+                    let regularizer = rw * ent_coef * prob * (prob.ln() + entropy);
+                    let z_pen = if let Some(lg) = logit_row {
+                        rw * opt.logit_l2 * (lg[j] - logit_mean)
+                    } else {
+                        0.
+                    };
+                    let ds = score + regularizer + z_pen;
                     h.score_grad += ds * ds;
                     if let Some(start) = offset_start {
                         for (dst, &x) in self.grads[start..]
@@ -1651,8 +2036,6 @@ impl Objective {
                 }
             }
         }
-        // Chain the explicit f64 cotangents through the entire Burn graph. No
-        // surrogate based on individual token ratios ever enters this reduction.
         let mut vjp = (evaluated.values * vector(&dvalues)).sum();
         for (stage, grad) in evaluated.stages.into_iter().zip(stages) {
             ensure(stage.dims()[0] == grad.len(), "wrong active score count")?;
@@ -1665,12 +2048,23 @@ impl Objective {
         for (g, x) in self.grads.iter_mut().zip(to_vec(dw)?) {
             *g += x as f64;
         }
-        // A separate value-only VJP partitions the shared norm. It never
-        // enters the optimizer or reevaluates any action support.
         if !self.shared_critic.is_empty() && dvalues.iter().any(|&v| v != 0.) {
             let weights = vector(&model.params).require_grad();
             let states = rows.iter().map(|r| &r.behavior.state).collect::<Vec<_>>();
-            let values = model.encode(&states, &layout, &weights, true)?.value;
+            let enc = model.encode(&states, &layout, &weights, true)?;
+            let values = if let Some(cols) = enc.value_cols {
+                let n_tasks = cols.dims()[1];
+                let dev = weights.device();
+                let pick: Vec<i32> = rows
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| (i * n_tasks + r.task.min(n_tasks - 1)) as i32)
+                    .collect();
+                cols.reshape([rows.len() * n_tasks])
+                    .select(0, indices_on(pick, &dev))
+            } else {
+                enc.value
+            };
             let gv = (values * vector(&dvalues)).sum().backward();
             let dw = weights
                 .grad(&gv)
@@ -1689,19 +2083,29 @@ impl Model {
         denominator: usize,
         opt: Optim,
     ) -> Result<(Stats, Vec<f64>)> {
-        let g = self.differentiate_parts_with(rows, denominator, opt, false, true)?;
+        let g =
+            self.differentiate_parts_ext(rows, denominator, opt, None, GradMask::ALL, false, true)?;
         Ok((g.stats, g.total))
     }
-    fn differentiate_parts_with(
+    #[allow(clippy::too_many_arguments)]
+    fn differentiate_parts_ext(
         &self,
         rows: &[Row<'_>],
         denominator: usize,
         opt: Optim,
+        head_entropy: Option<&HeadEntropy>,
+        grad_mask: GradMask,
         trusted: bool,
         split_shared: bool,
     ) -> Result<Gradients> {
         self.validate()?;
         opt.validate()?;
+        if let Some(he) = head_entropy {
+            ensure(
+                he.values().all(|&v| v.is_finite() && v >= 0.),
+                "invalid head entropy override",
+            )?;
+        }
         ensure(
             !rows.is_empty() && denominator > 0,
             "empty optimization batch",
@@ -1709,17 +2113,13 @@ impl Model {
         let layout = self.layout()?;
         let counts = layout.counts;
         let shared_len = if split_shared { counts.shared } else { 0 };
-        // Keep the historical partition for unmodified models. A larger
-        // microbatch amortizes graph construction on short, ragged paths.
         let block_size = if self.priors.is_some() {
             BLOCK * 4
         } else {
             BLOCK
         };
         let chunks: Vec<&[Row<'_>]> = rows.chunks(block_size).collect();
-        let workers = std::thread::available_parallelism()
-            .map_or(1, |n| n.get())
-            .min(chunks.len());
+        let workers = worker_threads().min(chunks.len());
         let mut objective = Objective::empty(self.params.len(), shared_len);
         if workers > 1 && chunks.len() > 1 {
             let next = AtomicUsize::new(0);
@@ -1735,7 +2135,14 @@ impl Model {
                             }
                             let mut part = Objective::empty(self.params.len(), shared_len);
                             let res = part
-                                .accumulate(self, chunks[idx], opt, trusted)
+                                .accumulate(
+                                    self,
+                                    chunks[idx],
+                                    opt,
+                                    head_entropy,
+                                    grad_mask,
+                                    trusted,
+                                )
                                 .map(|()| part);
                             *slots[idx].lock().expect("chunk lock poisoned") = Some(res);
                         }
@@ -1748,7 +2155,7 @@ impl Model {
             }
         } else {
             for block in chunks {
-                objective.accumulate(self, block, opt, trusted)?;
+                objective.accumulate(self, block, opt, head_entropy, grad_mask, trusted)?;
             }
         }
         let Objective {
@@ -1830,6 +2237,8 @@ impl Model {
                 behavior: t,
                 target: None,
                 score: None,
+                weight: 1.,
+                task: 0,
             })
             .collect::<Vec<_>>();
         self.differentiate(&rows, rows.len(), Optim::default())
@@ -1842,6 +2251,8 @@ impl Model {
                 behavior: t,
                 target: None,
                 score: None,
+                weight: 1.,
+                task: 0,
             })
             .collect::<Vec<_>>();
         self.update(self.differentiate(&rows, rows.len(), optim)?, optim)

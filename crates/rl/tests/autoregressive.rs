@@ -1222,3 +1222,349 @@ fn relational_pool_spatial_passive_and_grouped_frozen() -> Result<()> {
     close(raw.targets[3][0].advantage, 300.0, 1e-4);
     Ok(())
 }
+
+#[test]
+fn frontier_018_extensions() -> Result<()> {
+    use rl::train::curriculum::{PlrMetric, SchedulerConfig, TaskObservation, TaskScheduler};
+    use std::collections::BTreeMap;
+
+    // 1. Build provenance is populated.
+    assert_eq!(rl::BUILD_INFO.source_hash.len(), 64);
+    assert!(
+        rl::BUILD_INFO
+            .source_hash
+            .chars()
+            .all(|c| c.is_ascii_hexdigit())
+    );
+    assert!(!rl::BUILD_INFO.git_rev.is_empty());
+
+    // 2. Independent critic width/depth + PopArt exact output preservation + checkpoint round-trip.
+    let net = Network {
+        encoder: Encoder::Relational,
+        width: 8,
+        depth: 0,
+        attention: 8,
+        attn_heads: 2,
+        head: 8,
+        critic_width: Some(16),
+        critic_depth: Some(2),
+        ..Default::default()
+    };
+    let mut m = Model::new(Pick::default().schema(), net, 77)?
+        .with_popart(3, 0.5, 1e-3, 77)?
+        .with_prior_heads(&[0], 1.5)?;
+    m.capture_init();
+    assert!(m.counts().critic > 16 * 16);
+    let st = Pick::default().observe();
+    let v_before: Vec<f64> = (0..3).map(|k| m.value_task(&st, k).unwrap()).collect();
+    m.update_popart(0, &[10.0, 20.0, 30.0])?;
+    m.update_popart(1, &[-5.0, -4.0, -3.0])?;
+    m.update_popart(2, &[100.0, 150.0, 200.0])?;
+    for (k, &vb) in v_before.iter().enumerate() {
+        let va = m.value_task(&st, k)?;
+        close(va, vb, 1e-4);
+    }
+    let mut restored = Model::new(Pick::default().schema(), net, 99)?
+        .with_popart(3, 0.5, 1e-3, 99)?
+        .with_prior_heads(&[0], 1.5)?;
+    restored.restore(&m.checkpoint()?)?;
+    assert_eq!(restored.parameters(), m.parameters());
+    assert_eq!(restored.popart(), m.popart());
+    assert_eq!(restored.init_params(), m.init_params());
+
+    // 3. ExploreMix records exact behavior distribution and joint log_prob.
+    let mut explore = ExploreMix::default();
+    explore.epsilon.insert(0, 0.4);
+    explore.temperature.insert(0, 2.0);
+    let p = Pick::default();
+    let base_paths = traces(&m, p)?;
+    let mut rngs = [12345u64];
+    let tr = m
+        .sample_batch_with_options(
+            &[p.observe()],
+            &[p],
+            &mut rngs,
+            false,
+            Some(&explore),
+            Some(&[1]),
+        )?
+        .remove(0);
+    tr.check()?;
+    let matching = base_paths
+        .iter()
+        .find(|bp| bp.tokens() == tr.tokens())
+        .unwrap();
+    // Depth 0 has head 0; if non-singleton, verify exact epsilon + temp transform.
+    let base_logits = m.logits(matching)?;
+    if base_logits[0].len() > 1 {
+        let scaled: Vec<f64> = base_logits[0].iter().map(|&x| x / 2.0).collect();
+        let mx = scaled.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let ex: Vec<f64> = scaled.iter().map(|&x| (x - mx).exp()).collect();
+        let sm: f64 = ex.iter().sum();
+        let n = ex.len() as f64;
+        for (j, &obs_p) in tr.choices[0].probabilities.iter().enumerate() {
+            close(obs_p, 0.6 * (ex[j] / sm) + 0.4 / n, 1e-6);
+        }
+    }
+
+    // 4. Gradient decomposition, head entropy, logit_l2, and reduction modes.
+    let ep_short = vec![Transition {
+        trace: base_paths[0].clone(),
+        reward: Reward::One(1.0),
+        training: None,
+        terminated: true,
+        truncated: false,
+        next_value: 0.,
+    }];
+    let ep_long = vec![
+        Transition {
+            trace: base_paths[0].clone(),
+            reward: Reward::One(0.2),
+            training: None,
+            terminated: false,
+            truncated: false,
+            next_value: base_paths[1].value,
+        },
+        Transition {
+            trace: base_paths[1].clone(),
+            reward: Reward::One(0.8),
+            training: None,
+            terminated: true,
+            truncated: false,
+            next_value: 0.,
+        },
+    ];
+    let eps = vec![ep_short, ep_long];
+    let frozen = Frozen::new(&eps, 1.0, 1.0, false)?;
+    let mut he = BTreeMap::new();
+    he.insert(0, 0.02);
+    let opt = Optim {
+        entropy: 0.01,
+        critic: 0.5,
+        logit_l2: 0.005,
+        reduction: Reduction::MeanEpisodeDecision,
+        ..Default::default()
+    };
+    let tasks = [0usize, 1];
+    let full = m.frozen_gradient_with(&frozen, &[0, 1], Some(&tasks), opt, Some(&he), false)?;
+    let parts = m.frozen_gradient_parts(&frozen, &[0, 1], Some(&tasks), opt, Some(&he))?;
+    for i in 0..full.total.len() {
+        close(full.total[i], parts.total[i], 2e-5);
+        close(
+            parts.total[i],
+            parts.ppo_actor[i] + parts.entropy[i] + parts.critic[i],
+            1e-12,
+        );
+    }
+    // Check Episode vs Decision reduction ratio (= total_decisions / n_episodes = 3 / 2).
+    let g_ep = m.frozen_gradient_with(
+        &frozen,
+        &[0, 1],
+        Some(&tasks),
+        Optim {
+            reduction: Reduction::Episode,
+            ..opt
+        },
+        None,
+        false,
+    )?;
+    let g_dec = m.frozen_gradient_with(
+        &frozen,
+        &[0, 1],
+        Some(&tasks),
+        Optim {
+            reduction: Reduction::Decision,
+            ..opt
+        },
+        None,
+        false,
+    )?;
+    close(g_ep.stats.grad_norm / g_dec.stats.grad_norm, 1.5, 1e-5);
+
+    // 5. PCGrad projects conflicting vectors and leaves aligned vectors intact.
+    let (comb, st_pc) = pcgrad_combine(&[vec![1.0, 1.0], vec![-1.0, 1.0]], None, 1)?;
+    assert_eq!(st_pc.conflicts, 0);
+    close(comb[0], 0.0, 1e-12);
+    close(comb[1], 1.0, 1e-12);
+    let (comb2, st_pc2) = pcgrad_combine(&[vec![2.0, 0.0], vec![-1.0, 1.0]], None, 2)?;
+    assert_eq!(st_pc2.conflicts, 1);
+    assert!(st_pc2.mean_cos < 0.);
+    // g0 projected onto g1=(-1,1): dot=-2, ||g1||^2=2 -> (2,0) - (-1)*(-1,1) = (1, 1).
+    // g1 projected onto g0=(2,0): dot=-2, ||g0||^2=4 -> (-1,1) - (-0.5)*(2,0) = (0, 1).
+    // Mean = (0.5, 1.0).
+    close(comb2[0], 0.5, 1e-12);
+    close(comb2[1], 1.0, 1e-12);
+
+    // 6. AdamW weight_decay and L2-init + shrink_and_perturb preserve norm/bias when excluded.
+    let mask = m.decay_mask();
+    assert!(mask.iter().any(|&b| b) && mask.iter().any(|&b| !b));
+    let mut m_reg = m.clone();
+    let p_orig = m_reg.parameters().to_vec();
+    let zero_g = vec![0.0; p_orig.len()];
+    m_reg.apply_gradient(
+        &zero_g,
+        Optim {
+            lr: 0.1,
+            weight_decay: 0.5,
+            l2_init: 0.0,
+            ..Default::default()
+        },
+        Groups::default(),
+    )?;
+    for i in 0..p_orig.len() {
+        if !mask[i] {
+            assert_eq!(m_reg.parameters()[i], p_orig[i]);
+        } else if p_orig[i].abs() > 1e-3 {
+            assert!(m_reg.parameters()[i].abs() < p_orig[i].abs());
+        }
+    }
+    // L2-init toward original anchor pulls decayed weights back toward init_params.
+    let dist_before: f64 = m_reg
+        .parameters()
+        .iter()
+        .zip(&p_orig)
+        .map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2))
+        .sum::<f64>()
+        .sqrt();
+    m_reg.apply_gradient(
+        &zero_g,
+        Optim {
+            lr: 0.1,
+            l2_init: 2.0,
+            ..Default::default()
+        },
+        Groups::default(),
+    )?;
+    let dist_after: f64 = m_reg
+        .parameters()
+        .iter()
+        .zip(&p_orig)
+        .map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2))
+        .sum::<f64>()
+        .sqrt();
+    assert!(dist_after < dist_before);
+    let mut m_sp = m.clone();
+    let disp = m_sp.shrink_and_perturb(0.9, 0.1, 999, true, false)?;
+    assert!(disp > 0.);
+    for i in 0..p_orig.len() {
+        if !mask[i] {
+            assert_eq!(m_sp.parameters()[i], p_orig[i]);
+        }
+    }
+
+    // 7. Network inspection, churn, and disposable actor/critic probes.
+    let ns = m.inspect_network(std::slice::from_ref(&st), &base_paths)?;
+    assert_eq!(ns.total_params, m.parameters().len());
+    assert!(ns.activations.iter().all(|a| a.erank_raw.is_finite()));
+    let churn = m.measure_churn(&base_paths, &m_sp)?;
+    assert!(churn.mean_kl >= 0. && churn.mean_kl.is_finite());
+    let probe_items: Vec<ActorProbeItem> = base_paths
+        .iter()
+        .filter(|t| t.choices[0].candidates.len() > 1)
+        .map(|t| {
+            let k = t.choices[0].candidates.len();
+            let mut target = vec![0.05 / (k - 1) as f64; k];
+            target[0] = 0.95;
+            ActorProbeItem {
+                trace: t.clone(),
+                depth: 0,
+                target,
+            }
+        })
+        .collect();
+    if !probe_items.is_empty() {
+        let before_params = m.parameters().to_vec();
+        let pr = m.run_actor_probe(&probe_items, 0.02, 5.0, 20, ProbeSubset::All)?;
+        assert_eq!(m.parameters(), before_params.as_slice());
+        assert!(pr.final_loss < pr.initial_loss);
+    }
+    let cr = m.run_critic_probe(
+        &[(st.clone(), v_before[0] + 2.0)],
+        0.05,
+        5.0,
+        20,
+        ProbeSubset::CriticOnly,
+    )?;
+    assert!(cr.final_loss < cr.initial_loss);
+
+    // 8. Curriculum schedulers enforce floor, allocate exact lanes, and boost forgetting.
+    let cfgs = vec![
+        SchedulerConfig::Uniform,
+        SchedulerConfig::Fixed {
+            weights: vec![1.0, 3.0, 2.0],
+        },
+        SchedulerConfig::Tscl {
+            window: 4,
+            ema: 0.5,
+            temp: 0.5,
+            floor: 0.1,
+            forgetting_weight: 5.0,
+            use_abs_lp: false,
+        },
+        SchedulerConfig::Plr {
+            ema: 0.5,
+            score_temp: 1.0,
+            staleness_coef: 0.3,
+            floor: 0.1,
+            metric: PlrMetric::PositiveValueLoss,
+        },
+        SchedulerConfig::Exp3S {
+            window: 4,
+            gamma: 0.1,
+            alpha: 0.05,
+            eta: 0.5,
+            floor: 0.1,
+        },
+        SchedulerConfig::Hybrid {
+            window: 4,
+            ema: 0.5,
+            lp_weight: 1.0,
+            pvl_weight: 0.5,
+            forget_weight: 2.0,
+            staleness_coef: 0.2,
+            temp: 1.0,
+            floor: 0.1,
+        },
+    ];
+    for cfg in cfgs {
+        let mut sc = TaskScheduler::new(cfg.clone(), 3)?;
+        for t in 0..6 {
+            let s0 = if t < 3 { 0.9 } else { 0.2 }; // Task 0 regresses (forgetting)
+            let s1 = 0.2 + 0.12 * t as f64; // Task 1 steadily improves
+            let s2 = 0.5; // Task 2 flat
+            sc.observe(&[
+                TaskObservation {
+                    score: s0,
+                    pvl: 0.8,
+                    abs_gae: 1.0,
+                    ceiling: 1.0,
+                    episodes: 4,
+                },
+                TaskObservation {
+                    score: s1,
+                    pvl: 0.3,
+                    abs_gae: 0.4,
+                    ceiling: 1.0,
+                    episodes: 4,
+                },
+                TaskObservation {
+                    score: s2,
+                    pvl: 0.1,
+                    abs_gae: 0.2,
+                    ceiling: 1.0,
+                    episodes: 4,
+                },
+            ])?;
+        }
+        let alloc = sc.allocate_lanes(16, 42);
+        assert_eq!(alloc.len(), 16);
+        assert!(alloc.iter().all(|&i| i < 3));
+        if matches!(cfg, SchedulerConfig::Tscl { .. }) {
+            assert!(sc.weights()[0] > sc.weights()[2]);
+            assert!(sc.weights().iter().all(|&w| w >= 0.1 - 1e-9));
+        }
+        let rt: TaskScheduler = serde_json::from_str(&serde_json::to_string(&sc)?)?;
+        assert_eq!(rt.weights(), sc.weights());
+    }
+    Ok(())
+}

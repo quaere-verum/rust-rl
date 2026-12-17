@@ -43,3 +43,21 @@ pub mod profiling;
 )]
 pub mod train;
 pub use core::{Error, Result};
+
+/// Compile-time source provenance for the actually compiled `rust-rl` crate.
+/// Reflects local overrides and Cargo `[patch]` builds rather than only a
+/// downstream `Cargo.toml` revision string.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BuildInfo {
+    pub version: &'static str,
+    pub git_rev: &'static str,
+    pub dirty: bool,
+    pub source_hash: &'static str,
+}
+
+pub const BUILD_INFO: BuildInfo = BuildInfo {
+    version: env!("CARGO_PKG_VERSION"),
+    git_rev: env!("RUST_RL_GIT_REV"),
+    dirty: matches!(env!("RUST_RL_GIT_DIRTY").as_bytes(), b"true"),
+    source_hash: env!("RUST_RL_SOURCE_HASH"),
+};

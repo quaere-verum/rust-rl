@@ -2,6 +2,7 @@ pub mod behavior;
 pub mod checkpoint;
 pub mod config;
 pub mod counters;
+pub mod curriculum;
 pub mod observer;
 pub mod policy_comparison;
 pub mod recurrent;

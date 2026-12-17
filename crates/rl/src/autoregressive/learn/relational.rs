@@ -44,6 +44,7 @@ pub(super) struct RelationalLayout {
     pub ln_out: Mat,
     pub ln_ctx: Mat,
     pub critic_hidden: Mat,
+    pub critic_extra: Vec<(Mat, Mat)>,
     pub ln_k: Mat,
     pub ln_q: Mat,
     pub ln_rec: Mat,
@@ -150,6 +151,19 @@ fn spatial_bias_tensor(
 }
 
 impl Model {
+    pub(super) fn critic_hidden_from_ctx(
+        &self,
+        ctx: &Tensor<2>,
+        rel: &RelationalLayout,
+        w: &Tensor<1>,
+    ) -> Tensor<2> {
+        let mut vh = silu(linear(ctx.clone(), rel.critic_hidden, w));
+        for &(ln, lin) in &rel.critic_extra {
+            vh = vh.clone() + linear(silu(layer_norm(vh, ln, w)), lin, w);
+        }
+        vh
+    }
+
     pub(super) fn encode_relational(
         &self,
         states: &[&State],
@@ -602,13 +616,22 @@ impl Model {
             w,
         ));
 
-        let v_hidden = silu(linear(context.clone(), rel.critic_hidden, w));
-        let value = linear(v_hidden, l.critic, w).reshape([b]);
+        let v_hidden = self.critic_hidden_from_ctx(&context, rel, w);
+        let value_raw = linear(v_hidden, l.critic, w);
+        let (value, value_cols) = if l.critic.cols > 1 {
+            (
+                value_raw.clone().narrow(1, 0, 1).reshape([b]),
+                Some(value_raw),
+            )
+        } else {
+            (value_raw.reshape([b]), None)
+        };
 
         Ok(Encoded {
             global: context,
             entities: Tensor::cat(vec![all, filled_on(1, width, 0., &dev)], 0),
             value,
+            value_cols,
             slots,
             positions,
         })

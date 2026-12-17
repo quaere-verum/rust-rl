@@ -178,7 +178,8 @@ impl Model {
         self.updates == 0 && self.direct.is_none() && self.context.is_none() && !self.separate
     }
     pub(super) fn extended_layout(&self) -> Result<Layout> {
-        let mut l = Layout::new(&self.schema, self.network, self.priors.as_ref())?;
+        let n_tasks = self.popart.as_ref().map_or(1, |p| p.num_tasks);
+        let mut l = Layout::new(&self.schema, self.network, self.priors.as_ref(), n_tasks)?;
         let mut end = l.counts.total;
         for (opt, mat, dim) in [
             (&self.direct, &mut l.direct, self.schema.candidate),
@@ -240,6 +241,9 @@ impl Model {
         self.params.resize(end, 0.);
         self.m.resize(end, 0.);
         self.v.resize(end, 0.);
+        if let Some(p0) = &mut self.init_params {
+            p0.resize(end, 0.);
+        }
         Ok(self)
     }
     /// Replace the nonlinear candidate score on selected heads with
@@ -265,6 +269,9 @@ impl Model {
         self.params.extend_from_within(..l.encoder_end);
         self.m.resize(l.counts.total, 0.);
         self.v.resize(l.counts.total, 0.);
+        if let Some(p0) = &mut self.init_params {
+            p0.extend_from_within(..l.encoder_end);
+        }
         Ok(self)
     }
     /// Disjoint flat ranges. In a split model the actor encoder follows
@@ -299,6 +306,220 @@ impl Model {
             out.push(("actor_encoder", l.duplicate..self.params.len()));
         }
         out
+    }
+    /// Fine-grained named parameter ranges for per-layer diagnostics.
+    pub fn named_blocks(&self) -> Vec<(String, Range<usize>)> {
+        let l = self.layout().expect("validated model");
+        let rng = |m: Mat| m.start..m.start + m.rows * m.cols;
+        let prefix = if self.separate { "critic_enc." } else { "" };
+        let mut out = Vec::new();
+        let push_enc = |out: &mut Vec<(String, Range<usize>)>, pfx: &str, off: usize| {
+            let sr = |m: Mat| (m.start + off)..(m.start + off + m.rows * m.cols);
+            out.push((format!("{pfx}inputs"), sr(l.inputs)));
+            out.push((format!("{pfx}global"), sr(l.global)));
+            if let Some(rel) = &l.relational {
+                out.push((format!("{pfx}ln_e"), sr(rel.ln_e)));
+                out.push((format!("{pfx}ln_g"), sr(rel.ln_g)));
+                out.push((format!("{pfx}film"), sr(rel.film)));
+                for (i, blk) in rel.blocks.iter().enumerate() {
+                    let end = blk
+                        .spatial_bias
+                        .map_or(blk.ff2.start + blk.ff2.rows * blk.ff2.cols, |sb| {
+                            sb.start + sb.rows * sb.cols
+                        });
+                    out.push((
+                        format!("{pfx}block_{i}"),
+                        (blk.ln1.start + off)..(end + off),
+                    ));
+                }
+                for (i, blk) in rel.latent_blocks.iter().enumerate() {
+                    out.push((
+                        format!("{pfx}latent_{i}"),
+                        (blk.ln_e.start + off)..(blk.ff2.start + blk.ff2.rows * blk.ff2.cols + off),
+                    ));
+                }
+                out.push((format!("{pfx}ln_out"), sr(rel.ln_out)));
+                out.push((format!("{pfx}fusion"), sr(l.fusion)));
+                out.push((format!("{pfx}ln_ctx"), sr(rel.ln_ctx)));
+            } else {
+                out.push((format!("{pfx}fusion"), sr(l.fusion)));
+            }
+        };
+        push_enc(&mut out, prefix, 0);
+        if let Some(rel) = &l.relational {
+            out.push(("critic_hidden".into(), rng(rel.critic_hidden)));
+            for (i, &(ln, lin)) in rel.critic_extra.iter().enumerate() {
+                out.push((
+                    format!("critic_extra_{i}"),
+                    ln.start..lin.start + lin.rows * lin.cols,
+                ));
+            }
+        }
+        out.push(("critic_out".into(), rng(l.critic)));
+        out.push(("keys".into(), rng(l.keys)));
+        out.push(("query".into(), rng(l.query)));
+        out.push(("recurrence".into(), rng(l.recurrence)));
+        if let Some(rel) = &l.relational
+            && let Some(sp) = rel.spatial_pair
+        {
+            out.push(("spatial_pair".into(), rng(sp)));
+        }
+        for (name, m) in [
+            ("prior_gain", l.residual_heads),
+            ("offsets", l.offsets),
+            ("direct", l.direct),
+            ("context", l.context),
+        ] {
+            if m.rows > 0 {
+                out.push((name.into(), rng(m)));
+            }
+        }
+        if self.separate {
+            push_enc(&mut out, "actor_enc.", l.duplicate);
+        }
+        out
+    }
+    /// Boolean mask identifying weight-matrix entries eligible for decoupled
+    /// weight decay / `L2-init` (excludes biases and LayerNorm scale/shift rows).
+    pub fn decay_mask(&self) -> Vec<bool> {
+        let l = self.layout().expect("validated model");
+        let mut mask = vec![false; self.params.len()];
+        let mark_linear = |mask: &mut [bool], m: Mat, off: usize| {
+            if m.rows > 1 {
+                let s = m.start + off;
+                let n = (m.rows - 1) * m.cols;
+                mask[s..s + n].fill(true);
+            }
+        };
+        let mark_full = |mask: &mut [bool], m: Mat, off: usize| {
+            let s = m.start + off;
+            mask[s..s + m.rows * m.cols].fill(true);
+        };
+        let mark_enc = |mask: &mut [bool], off: usize| {
+            if let Some(rel) = &l.relational {
+                mark_linear(mask, l.inputs, off);
+                mark_linear(mask, l.global, off);
+                mark_linear(mask, rel.film, off);
+                for blk in &rel.blocks {
+                    for m in [blk.wq, blk.wk, blk.wv] {
+                        mark_full(mask, m, off);
+                    }
+                    for m in [blk.wo, blk.ff1, blk.ff2] {
+                        mark_linear(mask, m, off);
+                    }
+                    if let Some(sb) = blk.spatial_bias {
+                        mark_full(mask, sb, off);
+                    }
+                }
+                for blk in &rel.latent_blocks {
+                    for m in [blk.wk, blk.wv, blk.wrq, blk.wrk] {
+                        mark_full(mask, m, off);
+                    }
+                    for m in [blk.wq, blk.wg_out, blk.we_out, blk.film, blk.ff1, blk.ff2] {
+                        mark_linear(mask, m, off);
+                    }
+                }
+                mark_linear(mask, l.fusion, off);
+            } else {
+                mark_full(mask, l.inputs, off);
+                mark_linear(mask, l.global, off);
+                for &m in &l.residual {
+                    mark_full(mask, m, off);
+                }
+                if let Some(attn) = l.attention {
+                    for m in attn {
+                        mark_full(mask, m, off);
+                    }
+                }
+                mark_full(mask, l.fusion, off);
+            }
+        };
+        mark_enc(&mut mask, 0);
+        if let Some(rel) = &l.relational {
+            mark_linear(&mut mask, rel.critic_hidden, 0);
+            for &(_, lin) in &rel.critic_extra {
+                mark_linear(&mut mask, lin, 0);
+            }
+            mark_linear(&mut mask, l.critic, 0);
+            mark_linear(&mut mask, l.keys, 0);
+            mark_full(&mut mask, l.query, 0);
+            mark_linear(&mut mask, l.recurrence, 0);
+            if let Some(sp) = rel.spatial_pair {
+                mark_full(&mut mask, sp, 0);
+            }
+        } else {
+            mark_linear(&mut mask, l.critic, 0);
+            mark_full(&mut mask, l.keys, 0);
+            mark_full(&mut mask, l.query, 0);
+            mark_full(&mut mask, l.recurrence, 0);
+        }
+        for m in [l.residual_heads, l.offsets, l.direct, l.context] {
+            if m.rows > 0 {
+                mark_full(&mut mask, m, 0);
+            }
+        }
+        if self.separate {
+            mark_enc(&mut mask, l.duplicate);
+        }
+        mask
+    }
+    /// Soft shrink-and-perturb (Ash & Adams, 2020): `p <- shrink * p + perturb * p_fresh`,
+    /// where `p_fresh` is drawn from the model's canonical initialization distribution.
+    /// Returns the L2 parameter displacement induced by the perturbation.
+    pub fn shrink_and_perturb(
+        &mut self,
+        shrink: f32,
+        perturb: f32,
+        seed: u64,
+        reset_moments: bool,
+        include_norm_bias: bool,
+    ) -> Result<f64> {
+        self.validate()?;
+        ensure(
+            shrink.is_finite()
+                && (0.0..=1.0).contains(&shrink)
+                && perturb.is_finite()
+                && perturb >= 0.,
+            "invalid shrink-and-perturb coefficients",
+        )?;
+        let l = self.layout()?;
+        let base_fresh = Layout::new(
+            &self.schema,
+            self.network,
+            self.priors.as_ref(),
+            self.popart.as_ref().map_or(1, |p| p.num_tasks),
+        )?
+        .initialize(seed);
+        let mut fresh = vec![0.0_f32; self.params.len()];
+        fresh[..base_fresh.len()].copy_from_slice(&base_fresh);
+        if self.separate {
+            let mut actor_fresh = Layout::new(
+                &self.schema,
+                self.network,
+                self.priors.as_ref(),
+                self.popart.as_ref().map_or(1, |p| p.num_tasks),
+            )?
+            .initialize(seed ^ 0xa076_1d64_78bd_642f);
+            actor_fresh.truncate(l.encoder_end);
+            fresh[l.duplicate..l.duplicate + l.encoder_end].copy_from_slice(&actor_fresh);
+        }
+        let mask = self.decay_mask();
+        let mut sq = 0.;
+        for i in 0..self.params.len() {
+            if !include_norm_bias && !mask[i] {
+                continue;
+            }
+            let old = self.params[i];
+            let new = shrink * old + perturb * fresh[i];
+            self.params[i] = new;
+            sq += (f64::from(new) - f64::from(old)).powi(2);
+            if reset_moments {
+                self.m[i] = 0.;
+                self.v[i] = 0.;
+            }
+        }
+        self.validate()?;
+        Ok(sq.sqrt())
     }
     pub fn moments(&self) -> (&[f64], &[f64]) {
         (&self.m, &self.v)
@@ -346,6 +567,8 @@ impl Model {
                 behavior: t,
                 target: None,
                 score: Some((s, None)),
+                weight: 1.,
+                task: 0,
             })
             .collect::<Vec<_>>();
         Ok(self.differentiate(&rows, 1, Optim::default())?.1)
@@ -360,23 +583,35 @@ impl Model {
                     behavior: t,
                     target: None,
                     score: Some((1., Some(depth))),
+                    weight: 1.,
+                    task: 0,
                 }],
                 1,
                 Optim::default(),
             )?
             .1)
     }
+    #[allow(clippy::too_many_arguments)]
     fn frozen_gradient_inner(
         &self,
         batch: &Frozen<'_>,
         indices: &[usize],
+        tasks: Option<&[usize]>,
         optim: Optim,
+        head_entropy: Option<&HeadEntropy>,
+        grad_mask: GradMask,
         split_shared: bool,
     ) -> Result<Gradients> {
         ensure(
             optim.normalize == batch.normalize,
             "freeze normalization before minibatching",
         )?;
+        if let Some(ts) = tasks {
+            ensure(
+                ts.len() == batch.episodes.len(),
+                "task id slice length mismatch",
+            )?;
+        }
         let mut rows = vec![];
         for &i in indices {
             let lane = batch
@@ -387,16 +622,34 @@ impl Model {
                 batch.targets.get(i).is_some_and(|t| t.len() == lane.len()),
                 "missing targets",
             )?;
+            let task = tasks.map_or(0, |ts| ts[i]);
+            let weight = match optim.reduction {
+                Reduction::MeanEpisodeDecision => 1. / lane.len() as f64,
+                Reduction::Episode | Reduction::Decision => 1.,
+            };
             for (s, y) in lane.iter().zip(&batch.targets[i]) {
                 rows.push(Row {
                     behavior: &s.trace,
                     target: Some(y.clone()),
                     score: None,
+                    weight,
+                    task,
                 });
             }
         }
-        let mut g =
-            self.differentiate_parts_with(&rows, indices.len(), optim, true, split_shared)?;
+        let denominator = match optim.reduction {
+            Reduction::Decision => rows.len(),
+            Reduction::Episode | Reduction::MeanEpisodeDecision => indices.len(),
+        };
+        let mut g = self.differentiate_parts_ext(
+            &rows,
+            denominator,
+            optim,
+            head_entropy,
+            grad_mask,
+            true,
+            split_shared,
+        )?;
         g.stats.advantage_mean = batch.mean;
         g.stats.advantage_std = batch.std;
         Ok(g)
@@ -407,7 +660,103 @@ impl Model {
         indices: &[usize],
         optim: Optim,
     ) -> Result<Gradients> {
-        self.frozen_gradient_inner(batch, indices, optim, true)
+        self.frozen_gradient_inner(batch, indices, None, optim, None, GradMask::ALL, true)
+    }
+    pub fn frozen_gradient_with(
+        &self,
+        batch: &Frozen<'_>,
+        indices: &[usize],
+        tasks: Option<&[usize]>,
+        optim: Optim,
+        head_entropy: Option<&HeadEntropy>,
+        split_shared: bool,
+    ) -> Result<Gradients> {
+        self.frozen_gradient_inner(
+            batch,
+            indices,
+            tasks,
+            optim,
+            head_entropy,
+            GradMask::ALL,
+            split_shared,
+        )
+    }
+    /// Decompose a frozen minibatch gradient into separate PPO policy, entropy,
+    /// and critic components using identical targets and reduction conventions.
+    pub fn frozen_gradient_parts(
+        &self,
+        batch: &Frozen<'_>,
+        indices: &[usize],
+        tasks: Option<&[usize]>,
+        optim: Optim,
+        head_entropy: Option<&HeadEntropy>,
+    ) -> Result<GradientParts> {
+        let g_ppo = self.frozen_gradient_inner(
+            batch,
+            indices,
+            tasks,
+            optim,
+            head_entropy,
+            GradMask {
+                actor_ppo: true,
+                entropy: false,
+                critic: false,
+            },
+            false,
+        )?;
+        let g_ent = if optim.entropy > 0.
+            || head_entropy.is_some_and(|h| !h.is_empty())
+            || optim.logit_l2 > 0.
+        {
+            self.frozen_gradient_inner(
+                batch,
+                indices,
+                tasks,
+                optim,
+                head_entropy,
+                GradMask {
+                    actor_ppo: false,
+                    entropy: true,
+                    critic: false,
+                },
+                false,
+            )?
+            .total
+        } else {
+            vec![0.; self.params.len()]
+        };
+        let g_crt = if optim.critic > 0. {
+            self.frozen_gradient_inner(
+                batch,
+                indices,
+                tasks,
+                optim,
+                head_entropy,
+                GradMask {
+                    actor_ppo: false,
+                    entropy: false,
+                    critic: true,
+                },
+                false,
+            )?
+            .total
+        } else {
+            vec![0.; self.params.len()]
+        };
+        let total: Vec<f64> = g_ppo
+            .total
+            .iter()
+            .zip(&g_ent)
+            .zip(&g_crt)
+            .map(|((&a, &e), &c)| a + e + c)
+            .collect();
+        Ok(GradientParts {
+            ppo_actor: g_ppo.total,
+            entropy: g_ent,
+            critic: g_crt,
+            total,
+            stats: g_ppo.stats,
+        })
     }
     /// Apply one Adam step over a frozen episode subset, skipping the separate
     /// shared-encoder value VJP unless `groups.stop_critic` requires it.
@@ -419,8 +768,27 @@ impl Model {
         optim: Optim,
         groups: Groups,
     ) -> Result<Stats> {
+        self.frozen_update_with(batch, indices, None, optim, groups, None)
+    }
+    pub fn frozen_update_with(
+        &mut self,
+        batch: &Frozen<'_>,
+        indices: &[usize],
+        tasks: Option<&[usize]>,
+        optim: Optim,
+        groups: Groups,
+        head_entropy: Option<&HeadEntropy>,
+    ) -> Result<Stats> {
         let split = groups.stop_critic && !self.separate;
-        let g = self.frozen_gradient_inner(batch, indices, optim, split)?;
+        let g = self.frozen_gradient_inner(
+            batch,
+            indices,
+            tasks,
+            optim,
+            head_entropy,
+            GradMask::ALL,
+            split,
+        )?;
         self.apply_gradient(&g.combined(groups), optim, groups)?;
         Ok(g.stats)
     }
@@ -458,6 +826,19 @@ impl Model {
             let scale = opt.max_grad / opt.max_grad.max(before);
             (scale, scale)
         };
+        let use_reg = opt.weight_decay > 0. || opt.l2_init > 0.;
+        if opt.l2_init > 0. {
+            ensure(
+                self.init_params.is_some(),
+                "l2_init regularization requires Model::capture_init() before updating",
+            )?;
+        }
+        let decay_mask = if use_reg && !opt.decay_norm_bias {
+            Some(self.decay_mask())
+        } else {
+            None
+        };
+        let init_ref = self.init_params.as_deref();
         let mut next = self.clone();
         next.updates = next
             .updates
@@ -477,7 +858,19 @@ impl Model {
             after += x * x;
             next.m[i] = 0.9 * self.m[i] + 0.1 * x;
             next.v[i] = 0.999 * self.v[i] + 0.001 * x * x;
-            next.params[i] -= (lr * (next.m[i] / d1) / ((next.v[i] / d2).sqrt() + 1e-8)) as f32;
+            let mut step = lr * (next.m[i] / d1) / ((next.v[i] / d2).sqrt() + 1e-8);
+            if use_reg && decay_mask.as_ref().is_none_or(|m| m[i]) {
+                let p = f64::from(self.params[i]);
+                if opt.weight_decay > 0. {
+                    step += lr * opt.weight_decay * p;
+                }
+                if opt.l2_init > 0.
+                    && let Some(p0) = init_ref
+                {
+                    step += lr * opt.l2_init * (p - f64::from(p0[i]));
+                }
+            }
+            next.params[i] -= step as f32;
             displacement += (f64::from(next.params[i]) - f64::from(self.params[i])).powi(2);
         }
         next.validate()?;
