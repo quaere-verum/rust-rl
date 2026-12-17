@@ -19,7 +19,22 @@ impl<'a> Frozen<'a> {
         lambda: f64,
         normalize: bool,
     ) -> Result<Self> {
+        Self::new_grouped(episodes, None, gamma, lambda, normalize)
+    }
+    /// Like `new`, optionally normalizing advantages independently within each
+    /// caller-supplied episode group (for groups with at least two episodes;
+    /// singleton groups fall back to global statistics).
+    pub fn new_grouped(
+        episodes: &'a [Vec<Transition>],
+        groups: Option<&[usize]>,
+        gamma: f64,
+        lambda: f64,
+        normalize: bool,
+    ) -> Result<Self> {
         ensure(!episodes.is_empty(), "no samples")?;
+        if let Some(g) = groups {
+            ensure(g.len() == episodes.len(), "group slice length mismatch")?;
+        }
         let mut raw = Vec::with_capacity(episodes.len());
         for episode in episodes {
             ensure(
@@ -46,8 +61,45 @@ impl<'a> Frozen<'a> {
             / count;
         let mut targets = raw.clone();
         if normalize {
-            for t in targets.iter_mut().flatten() {
-                t.advantage = (t.advantage - mean) / (variance + 1e-8).sqrt();
+            if let Some(g) = groups {
+                let mut ep_counts = std::collections::BTreeMap::<usize, usize>::new();
+                for &gid in g {
+                    *ep_counts.entry(gid).or_insert(0) += 1;
+                }
+                let mut stats = std::collections::BTreeMap::<usize, (f64, f64)>::new();
+                for (&gid, &n_ep) in &ep_counts {
+                    if n_ep < 2 {
+                        continue;
+                    }
+                    let mut n = 0usize;
+                    let mut sum = 0.;
+                    for (ep, &eg) in raw.iter().zip(g) {
+                        if eg == gid {
+                            n += ep.len();
+                            sum += ep.iter().map(|t| t.advantage).sum::<f64>();
+                        }
+                    }
+                    let gm = sum / n as f64;
+                    let mut gv = 0.;
+                    for (ep, &eg) in raw.iter().zip(g) {
+                        if eg == gid {
+                            gv += ep.iter().map(|t| (t.advantage - gm).powi(2)).sum::<f64>();
+                        }
+                    }
+                    gv /= n as f64;
+                    stats.insert(gid, (gm, gv));
+                }
+                for (ep, &eg) in targets.iter_mut().zip(g) {
+                    let (gm, gv) = stats.get(&eg).copied().unwrap_or((mean, variance));
+                    let denom = (gv + 1e-8).sqrt();
+                    for t in ep {
+                        t.advantage = (t.advantage - gm) / denom;
+                    }
+                }
+            } else {
+                for t in targets.iter_mut().flatten() {
+                    t.advantage = (t.advantage - mean) / (variance + 1e-8).sqrt();
+                }
             }
         }
         Ok(Self {

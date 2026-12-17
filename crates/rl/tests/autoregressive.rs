@@ -972,3 +972,253 @@ fn force_batch_temperature_and_optim_schedule() -> Result<()> {
     close(sched.at(base, 5)?.clip.unwrap(), 0.1, 1e-12);
     Ok(())
 }
+
+#[derive(Clone, Copy)]
+struct SpatialPick {
+    reverse: bool,
+    with_passive: bool,
+}
+
+impl SpatialPick {
+    fn schema() -> Schema {
+        Schema {
+            namespace: "spatial_pick".into(),
+            version: 1,
+            max_len: 2,
+            heads: 2,
+            global: 2,
+            entity: 3,
+            kinds: 2,
+            candidate: 1,
+        }
+    }
+    fn observe(&self) -> State {
+        let mut entities = vec![
+            Entity {
+                key: 10,
+                kind: 0,
+                features: vec![0.1, -0.2, 1.0],
+            },
+            Entity {
+                key: 20,
+                kind: 0,
+                features: vec![0.8, 0.4, -0.5],
+            },
+        ];
+        if self.with_passive {
+            entities.push(Entity {
+                key: 30,
+                kind: 1,
+                features: vec![0.15, -0.15, 0.25],
+            });
+            entities.push(Entity {
+                key: 40,
+                kind: 1,
+                features: vec![-0.9, 0.7, 0.25],
+            });
+        }
+        if self.reverse {
+            entities.reverse();
+        }
+        State {
+            global: vec![0.5, -0.25],
+            entities,
+        }
+    }
+}
+
+impl Provider for SpatialPick {
+    fn schema(&self) -> Schema {
+        Self::schema()
+    }
+    fn revision(&self) -> u64 {
+        u64::from(self.with_passive)
+    }
+    fn next(&self, prefix: &[Token]) -> Result<Support> {
+        let mk = |head: u16, id: u64, f: f32| Candidate {
+            token: Token {
+                head,
+                value: Value::Entity(id),
+            },
+            features: vec![f],
+            bias: 0.,
+        };
+        match prefix {
+            [] => Ok(Support::More(vec![mk(0, 10, 0.), mk(0, 20, 1.)])),
+            [_] => {
+                let mut opts = vec![mk(1, 10, 0.), mk(1, 20, 0.)];
+                if self.with_passive {
+                    opts.push(mk(1, 30, 1.));
+                    opts.push(mk(1, 40, 1.));
+                }
+                Ok(Support::More(opts))
+            }
+            [_, _] => Ok(Support::Complete),
+            _ => Err(rl::Error::Action("unexpected prefix".into())),
+        }
+    }
+}
+
+#[test]
+fn relational_pool_spatial_passive_and_grouped_frozen() -> Result<()> {
+    // Default Network JSON omits the three new optional fields for backward compatibility.
+    let def_json = serde_json::to_string(&Network::default())?;
+    assert!(!def_json.contains("pool_by_kind"));
+    assert!(!def_json.contains("spatial_cols"));
+    assert!(!def_json.contains("passive_kind_mask"));
+
+    // Invalid spatial_cols rejected.
+    for bad in [[0, 0], [0, 3], [5, 1]] {
+        let net = Network {
+            encoder: Encoder::Relational,
+            spatial_cols: Some(bad),
+            ..Default::default()
+        };
+        assert!(Model::new(SpatialPick::schema(), net, 1).is_err());
+    }
+
+    let a = SpatialPick {
+        reverse: false,
+        with_passive: true,
+    };
+    let a_rev = SpatialPick {
+        reverse: true,
+        with_passive: true,
+    };
+    let b = SpatialPick {
+        reverse: false,
+        with_passive: false,
+    };
+    let path_a = vec![
+        Token {
+            head: 0,
+            value: Value::Entity(10),
+        },
+        Token {
+            head: 1,
+            value: Value::Entity(30),
+        },
+    ];
+    let path_b = vec![
+        Token {
+            head: 0,
+            value: Value::Entity(20),
+        },
+        Token {
+            head: 1,
+            value: Value::Entity(10),
+        },
+    ];
+    for depth in [0usize, 1] {
+        for passive_mask in [0u64, 1u64 << 1] {
+            let net = Network {
+                encoder: Encoder::Relational,
+                width: 8,
+                depth,
+                attention: 8,
+                attn_heads: 2,
+                head: 8,
+                pool_by_kind: true,
+                spatial_cols: Some([0, 1]),
+                passive_kind_mask: passive_mask,
+                ..Default::default()
+            };
+            let mut m = Model::new(SpatialPick::schema(), net, 19)?;
+            let ta = m.force(&a.observe(), &a, &path_a)?;
+            let ta_rev = m.force(&a_rev.observe(), &a_rev, &path_a)?;
+            close(ta.log_prob, ta_rev.log_prob, 1e-5);
+            close(ta.value, ta_rev.value, 1e-5);
+
+            // Mixed batch: lane with passive entities + lane without passive entities.
+            let tb = m.force(&b.observe(), &b, &path_b)?;
+            let forced_batch = m.force_batch(
+                &[a.observe(), b.observe()],
+                &[a, b],
+                &[path_a.clone(), path_b.clone()],
+            )?;
+            let eval_batch = m.evaluate_batch(&forced_batch)?;
+            for (x, y) in forced_batch.iter().zip(&eval_batch) {
+                close(x.log_prob, y.log_prob, 2e-5);
+                close(x.value, y.value, 2e-5);
+            }
+            close(forced_batch[0].log_prob, ta.log_prob, 2e-5);
+            close(forced_batch[1].log_prob, tb.log_prob, 2e-5);
+
+            // All-no-passive batch also works cleanly when passive_kind_mask != 0.
+            let only_b = m.evaluate_batch(std::slice::from_ref(&tb))?;
+            close(only_b[0].log_prob, tb.log_prob, 2e-5);
+
+            // Gradient flow & checkpoint round-trip.
+            let eps = vec![
+                vec![Transition {
+                    trace: ta.clone(),
+                    reward: Reward::One(1.0),
+                    training: None,
+                    terminated: true,
+                    truncated: false,
+                    next_value: 0.,
+                }],
+                vec![Transition {
+                    trace: tb.clone(),
+                    reward: Reward::One(-1.0),
+                    training: None,
+                    terminated: true,
+                    truncated: false,
+                    next_value: 0.,
+                }],
+            ];
+            let frozen = Frozen::new(&eps, 1., 1., true)?;
+            let opt = Optim {
+                normalize: true,
+                ..Default::default()
+            };
+            let g = m.frozen_gradient(&frozen, &[0, 1], opt)?;
+            assert!(g.total.iter().all(|v| v.is_finite()));
+            assert!(g.stats.grad_norm > 0.);
+            m.apply_gradient(&g.total, Optim::default(), Groups::default())?;
+            let mut restored = Model::new(SpatialPick::schema(), net, 19)?;
+            restored.restore(&m.checkpoint()?)?;
+            assert_eq!(restored.parameters(), m.parameters());
+            assert_eq!(restored.moments(), m.moments());
+        }
+    }
+
+    // Frozen::new_grouped normalizes multi-episode groups independently; singleton falls back.
+    let m = model(Encoder::Pooled);
+    let t = traces(&m, Pick::default())?.remove(0);
+    let v = t.value;
+    let mk_ep = |r: f32| {
+        vec![Transition {
+            trace: t.clone(),
+            reward: Reward::One(r),
+            training: None,
+            terminated: true,
+            truncated: false,
+            next_value: 0.,
+        }]
+    };
+    let eps = vec![
+        mk_ep(v as f32 + 1.0),
+        mk_ep(v as f32 + 3.0),
+        mk_ep(v as f32 + 100.0),
+        mk_ep(v as f32 + 300.0),
+        mk_ep(v as f32 + 50.0),
+    ];
+    let groups = [0usize, 0, 1, 1, 2];
+    assert!(Frozen::new_grouped(&eps, Some(&[0, 1]), 1., 1., true).is_err());
+    let gf = Frozen::new_grouped(&eps, Some(&groups), 1., 1., true)?;
+    let glob = Frozen::new(&eps, 1., 1., true)?;
+    close(gf.targets[0][0].advantage, -1.0, 1e-4);
+    close(gf.targets[1][0].advantage, 1.0, 1e-4);
+    close(gf.targets[2][0].advantage, -1.0, 1e-4);
+    close(gf.targets[3][0].advantage, 1.0, 1e-4);
+    close(
+        gf.targets[4][0].advantage,
+        glob.targets[4][0].advantage,
+        1e-9,
+    );
+    let raw = Frozen::new_grouped(&eps, Some(&groups), 1., 1., false)?;
+    close(raw.targets[0][0].advantage, 1.0, 1e-5);
+    close(raw.targets[3][0].advantage, 300.0, 1e-4);
+    Ok(())
+}

@@ -19,6 +19,9 @@ pub enum Pooling {
 fn default_attn_heads() -> usize {
     4
 }
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Network {
@@ -30,6 +33,18 @@ pub struct Network {
     #[serde(default = "default_attn_heads")]
     pub attn_heads: usize,
     pub head: usize,
+    /// Use masked per-kind mean pooling in `Encoder::Relational` / `Latent`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pool_by_kind: bool,
+    /// Optional `[x, y]` entity feature columns for pairwise spatial attention
+    /// bias and previously-selected-entity candidate scoring bias.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spatial_cols: Option<[usize; 2]>,
+    /// Optional bitmask of passive entity kind indices (`(mask >> kind) & 1 == 1`).
+    /// In `Encoder::Relational`, active entities self-attend while passive entities
+    /// only cross-attend to active entities, preventing slot/plot dilution.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub passive_kind_mask: u64,
 }
 impl Default for Network {
     fn default() -> Self {
@@ -41,6 +56,9 @@ impl Default for Network {
             attention: 8,
             attn_heads: 4,
             head: 12,
+            pool_by_kind: false,
+            spatial_cols: None,
+            passive_kind_mask: 0,
         }
     }
 }
@@ -302,6 +320,12 @@ impl Layout {
                     "latent encoder requires 1..=64 latent slots (attn_heads)",
                 )?;
             }
+            if let Some([cx, cy]) = n.spatial_cols {
+                ensure(
+                    cx < s.entity && cy < s.entity && cx != cy,
+                    "spatial_cols must be distinct valid entity columns",
+                )?;
+            }
             let inputs = add(s.entity + s.kinds + 1, w);
             let global = add(s.global + 1, w);
             let ln_e = add(2, w);
@@ -318,6 +342,7 @@ impl Layout {
                         ln2: add(2, w),
                         ff1: add(w + 1, 2 * w),
                         ff2: add(2 * w + 1, w),
+                        spatial_bias: n.spatial_cols.map(|_| add(4, n.attn_heads)),
                     })
                     .collect();
                 (blocks, vec![])
@@ -344,7 +369,12 @@ impl Layout {
                 (vec![], latent_blocks)
             };
             let ln_out = add(2, w);
-            let fusion = add(3 * w + s.kinds + 1, h);
+            let fusion_in = if n.pool_by_kind {
+                2 * w + s.kinds * w + s.kinds + 1
+            } else {
+                3 * w + s.kinds + 1
+            };
+            let fusion = add(fusion_in, h);
             let ln_ctx = add(2, h);
             let critic_hidden = add(h + 1, h);
             let encoder_end = critic_hidden.start;
@@ -355,6 +385,7 @@ impl Layout {
             let ln_q = add(2, h);
             let recurrence = add(2 * h + 1, h);
             let ln_rec = add(2, h);
+            let spatial_pair = n.spatial_cols.map(|_| add(4, s.heads));
             let rel = relational::RelationalLayout {
                 ln_e,
                 ln_g,
@@ -367,6 +398,7 @@ impl Layout {
                 ln_k,
                 ln_q,
                 ln_rec,
+                spatial_pair,
             };
             (
                 inputs,
@@ -544,6 +576,8 @@ struct Encoded {
     entities: Tensor<2>,
     value: Tensor<1>,
     slots: Vec<Vec<(u64, i32)>>,
+    /// Parallel to `entities` rows when `Network::spatial_cols` is set; empty otherwise.
+    positions: Vec<Option<[f32; 2]>>,
 }
 fn infer_device() -> Device {
     Device::flex()
@@ -770,6 +804,7 @@ impl Model {
             entities: Tensor::cat(vec![all, filled_on(1, width, 0., &dev)], 0),
             value,
             slots,
+            positions: vec![],
         })
     }
     pub fn value(&self, state: &State) -> Result<f64> {
@@ -875,6 +910,7 @@ impl Model {
         let mut paths = vec![vec![]; b];
         let mut alive = vec![true; b];
         let mut hidden = encoded.global.clone();
+        let mut prev_pos: Vec<Option<[f32; 2]>> = vec![None; b];
         let stride = self.schema.candidate + self.schema.heads;
         let null_entity = (encoded.entities.dims()[0] - 1) as i32;
         for depth in 0..=self.schema.max_len {
@@ -961,6 +997,11 @@ impl Model {
             if total == 0 {
                 break;
             }
+            let pointers_copy = if !encoded.positions.is_empty() {
+                pointers.clone()
+            } else {
+                vec![]
+            };
             let inputs = Tensor::cat(
                 vec![
                     matrix_on_device(features, total, stride, &dev),
@@ -971,6 +1012,35 @@ impl Model {
                 ],
                 1,
             );
+            let pair_bias = if !encoded.positions.is_empty()
+                && let Some(rel) = &l.relational
+                && let Some(sp_mat) = rel.spatial_pair
+            {
+                let mut pf = vec![0.0_f32; total * 4];
+                for (row_idx, (&owner, &ptr)) in owners.iter().zip(&pointers_copy).enumerate() {
+                    if let (Some(pp), Some(cp)) =
+                        (prev_pos[owner as usize], encoded.positions[ptr as usize])
+                    {
+                        let dx = cp[0] - pp[0];
+                        let dy = cp[1] - pp[1];
+                        let d = dx.abs() + dy.abs();
+                        pf[row_idx * 4] = dx;
+                        pf[row_idx * 4 + 1] = dy;
+                        pf[row_idx * 4 + 2] = d;
+                        pf[row_idx * 4 + 3] = (-6.0 * d).exp();
+                    }
+                }
+                let head_oh = inputs
+                    .clone()
+                    .narrow(1, self.schema.candidate, self.schema.heads);
+                Some(
+                    (matrix_on_device(pf, total, 4, &dev).matmul(sp_mat.get(w)) * head_oh)
+                        .sum_dim(1)
+                        .reshape([total]),
+                )
+            } else {
+                None
+            };
             let keys = if let Some(rel) = &l.relational {
                 relational::layer_norm(relational::linear(inputs.clone(), l.keys, w), rel.ln_k, w)
             } else {
@@ -1009,6 +1079,11 @@ impl Model {
             let query = query.select(0, instances.clone());
             let scores = (query * keys.clone()).sum_dim(1).reshape([total])
                 / (self.network.head as f32).sqrt();
+            let scores = if let Some(pb) = pair_bias {
+                scores + pb
+            } else {
+                scores
+            };
             let scores = if self.context.is_some() || self.direct.is_some() {
                 let prefix = Tensor::cat(vec![hidden.clone(), filled_on(b, 1, 1., &dev)], 1)
                     .select(0, instances);
@@ -1147,6 +1222,12 @@ impl Model {
                     paths[i].push(candidates[chosen].token);
                 }
                 selected[i] = (offset + chosen) as i32;
+                if !pointers_copy.is_empty() {
+                    let ptr = pointers_copy[offset + chosen] as usize;
+                    if let Some(cp) = encoded.positions[ptr] {
+                        prev_pos[i] = Some(cp);
+                    }
+                }
                 offset += n;
                 traces[i].log_prob += probabilities[chosen].ln();
                 traces[i].choices.push(Choice {
