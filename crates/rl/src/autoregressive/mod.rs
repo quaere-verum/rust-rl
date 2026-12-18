@@ -132,18 +132,25 @@ impl Schema {
 impl State {
     pub fn validate(&self, s: &Schema) -> Result<()> {
         s.validate()?;
-        let mut ids = std::collections::HashSet::new();
         ensure(
             self.global.len() == s.global
                 && self.global.iter().all(|v| v.is_finite())
                 && self.entities.iter().all(|e| {
                     e.kind < s.kinds
-                        && ids.insert(e.key)
                         && e.features.len() == s.entity
                         && e.features.iter().all(|v| v.is_finite())
                 }),
             "invalid observation or duplicate entity key",
-        )
+        )?;
+        if !self.entities.windows(2).all(|p| p[0].key < p[1].key) {
+            let mut ids: Vec<u64> = self.entities.iter().map(|e| e.key).collect();
+            ids.sort_unstable();
+            ensure(
+                ids.windows(2).all(|p| p[0] < p[1]),
+                "invalid observation or duplicate entity key",
+            )?;
+        }
+        Ok(())
     }
 }
 fn check_support(s: &Schema, state: &State, candidates: &[Candidate]) -> Result<()> {
@@ -205,14 +212,49 @@ impl Trace {
                 && self.value.is_finite(),
             "malformed trace",
         )?;
+        let already_sorted = self.state.entities.windows(2).all(|p| p[0].key < p[1].key);
+        let sorted_ids: Vec<u64> = if already_sorted {
+            vec![]
+        } else {
+            let mut ids: Vec<u64> = self.state.entities.iter().map(|e| e.key).collect();
+            ids.sort_unstable();
+            ids
+        };
+        let has_entity = |k: u64| {
+            if already_sorted {
+                self.state
+                    .entities
+                    .binary_search_by_key(&k, |e| e.key)
+                    .is_ok()
+            } else {
+                sorted_ids.binary_search(&k).is_ok()
+            }
+        };
         let mut logp = 0.;
         for c in &self.choices {
-            check_support(&self.schema, &self.state, &c.candidates)?;
+            let first = c
+                .candidates
+                .first()
+                .ok_or_else(|| Error::Action("empty live support".into()))?;
             ensure(
-                c.chosen < c.candidates.len()
+                usize::from(first.token.head) < self.schema.heads
                     && c.candidates
                         .windows(2)
                         .all(|pair| pair[0].token < pair[1].token)
+                    && c.candidates.iter().all(|cand| {
+                        cand.token.head == first.token.head
+                            && cand.features.len() == self.schema.candidate
+                            && cand.features.iter().all(|v| v.is_finite())
+                            && cand.bias.abs() <= 100.
+                            && match cand.token.value {
+                                Value::Entity(k) => has_entity(k),
+                                _ => true,
+                            }
+                    }),
+                "invalid candidate, mixed head, missing entity or duplicate binding",
+            )?;
+            ensure(
+                c.chosen < c.candidates.len()
                     && c.candidates.len() == c.probabilities.len()
                     && c.probabilities.iter().all(|&p| p > 0. && p <= 1.)
                     && (c.probabilities.iter().sum::<f64>() - 1.).abs() < 1e-8,

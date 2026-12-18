@@ -1,5 +1,6 @@
 use super::*;
 mod evidence;
+mod fast_rel;
 mod multitask;
 mod popart;
 mod probes;
@@ -1084,6 +1085,7 @@ enum Selection<'a> {
 impl Model {
     /// One decision per independent lane. At each depth only active candidates
     /// are packed. Finished samples contribute no rows or gradient at later depths.
+    #[allow(dead_code)]
     fn forward(
         &self,
         states: &[&State],
@@ -1558,6 +1560,47 @@ impl Model {
             traces,
         })
     }
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn infer_with_tasks(
+        &self,
+        states: &[&State],
+        providers: &[&dyn Provider],
+        task_ids: Option<&[usize]>,
+        selection: Selection<'_>,
+        trusted: bool,
+        store_trace: bool,
+    ) -> Result<(Vec<Trace>, Vec<Vec<Vec<f64>>>)> {
+        let l = self.layout()?;
+        ensure(
+            l.counts.total == self.params.len(),
+            "network parameter mismatch",
+        )?;
+        if let Some(rel) = &l.relational
+            && self.uses_fast_rel(&l)
+        {
+            return fast_rel::forward_infer(
+                self,
+                &l,
+                rel,
+                states,
+                providers,
+                task_ids,
+                selection,
+                trusted,
+                store_trace,
+            );
+        }
+        let out = self.forward_with_tasks(
+            states,
+            providers,
+            task_ids,
+            selection,
+            &vec_on(&self.params, &infer_device()),
+            trusted,
+            store_trace,
+        )?;
+        Ok((out.traces, out.logits))
+    }
     pub fn sample_batch<P: Provider>(
         &self,
         states: &[State],
@@ -1572,19 +1615,19 @@ impl Model {
         } else {
             Selection::Draw(&mut pending)
         };
-        let out = self.forward(
+        let (traces, _) = self.infer_with_tasks(
             &states.iter().collect::<Vec<_>>(),
             &providers
                 .iter()
                 .map(|p| p as &dyn Provider)
                 .collect::<Vec<_>>(),
+            None,
             selection,
-            &vec_on(&self.params, &infer_device()),
             false,
             true,
         )?;
         rngs.copy_from_slice(&pending);
-        Ok(out.traces)
+        Ok(traces)
     }
     /// Sample a batch with softmax temperature scaling (evaluation/decoding helper).
     /// `temperature == 1.0` matches `sample_batch` identically.
@@ -1605,19 +1648,19 @@ impl Model {
         } else {
             Selection::DrawTemp(&mut pending, temperature)
         };
-        let out = self.forward(
+        let (traces, _) = self.infer_with_tasks(
             &states.iter().collect::<Vec<_>>(),
             &providers
                 .iter()
                 .map(|p| p as &dyn Provider)
                 .collect::<Vec<_>>(),
+            None,
             selection,
-            &vec_on(&self.params, &infer_device()),
             false,
             true,
         )?;
         rngs.copy_from_slice(&pending);
-        Ok(out.traces)
+        Ok(traces)
     }
     /// Sample a batch with optional per-head exploration mixture / temperature
     /// and optional per-lane PopArt task IDs. Recorded `probabilities` and
@@ -1643,7 +1686,7 @@ impl Model {
         } else {
             Selection::Draw(&mut pending)
         };
-        let out = self.forward_with_tasks(
+        let (traces, _) = self.infer_with_tasks(
             &states.iter().collect::<Vec<_>>(),
             &providers
                 .iter()
@@ -1651,12 +1694,11 @@ impl Model {
                 .collect::<Vec<_>>(),
             task_ids,
             selection,
-            &vec_on(&self.params, &infer_device()),
             false,
             true,
         )?;
         rngs.copy_from_slice(&pending);
-        Ok(out.traces)
+        Ok(traces)
     }
     /// Force recorded action paths through a single batched forward pass,
     /// preserving the exact per-lane floating-point rounding of `sample_batch`.
@@ -1667,19 +1709,18 @@ impl Model {
         paths: &[Vec<Token>],
     ) -> Result<Vec<Trace>> {
         ensure(states.len() == paths.len(), "wrong forced path count")?;
-        Ok(self
-            .forward(
-                &states.iter().collect::<Vec<_>>(),
-                &providers
-                    .iter()
-                    .map(|p| p as &dyn Provider)
-                    .collect::<Vec<_>>(),
-                Selection::Force(paths, false),
-                &vec_on(&self.params, &infer_device()),
-                false,
-                true,
-            )?
-            .traces)
+        let (traces, _) = self.infer_with_tasks(
+            &states.iter().collect::<Vec<_>>(),
+            &providers
+                .iter()
+                .map(|p| p as &dyn Provider)
+                .collect::<Vec<_>>(),
+            None,
+            Selection::Force(paths, false),
+            false,
+            true,
+        )?;
+        Ok(traces)
     }
     pub fn sample(
         &self,
@@ -1698,17 +1739,15 @@ impl Model {
             .remove(0))
     }
     pub fn force(&self, state: &State, provider: &impl Provider, path: &[Token]) -> Result<Trace> {
-        Ok(self
-            .forward(
-                &[state],
-                &[provider],
-                Selection::Force(&[path.to_vec()], false),
-                &vec_on(&self.params, &infer_device()),
-                false,
-                true,
-            )?
-            .traces
-            .remove(0))
+        let (mut traces, _) = self.infer_with_tasks(
+            &[state],
+            &[provider],
+            None,
+            Selection::Force(&[path.to_vec()], false),
+            false,
+            true,
+        )?;
+        Ok(traces.remove(0))
     }
     fn replay(
         &self,
@@ -1758,15 +1797,16 @@ impl Model {
         )
     }
     pub fn evaluate(&self, trace: &Trace) -> Result<Trace> {
-        Ok(self
-            .replay(
-                &[trace],
-                &vec_on(&self.params, &infer_device()),
-                false,
-                true,
-            )?
-            .traces
-            .remove(0))
+        ensure(trace.schema == self.schema, "lane count or schema mismatch")?;
+        let (mut traces, _) = self.infer_with_tasks(
+            &[&trace.state],
+            &[],
+            None,
+            Selection::Recorded(&[trace], false),
+            false,
+            true,
+        )?;
+        Ok(traces.remove(0))
     }
     pub fn evaluate_batch(&self, traces: &[Trace]) -> Result<Vec<Trace>> {
         Ok(self
@@ -1902,6 +1942,34 @@ impl Objective {
         trusted: bool,
     ) -> Result<()> {
         let layout = model.layout()?;
+        if let Some(rel) = &layout.relational
+            && model.uses_fast_rel(&layout)
+        {
+            return fast_rel::accumulate(
+                self,
+                model,
+                &layout,
+                rel,
+                rows,
+                opt,
+                head_entropy,
+                grad_mask,
+                trusted,
+            );
+        }
+        self.accumulate_burn(model, &layout, rows, opt, head_entropy, grad_mask, trusted)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn accumulate_burn(
+        &mut self,
+        model: &Model,
+        layout: &Layout,
+        rows: &[Row<'_>],
+        opt: Optim,
+        head_entropy: Option<&HeadEntropy>,
+        grad_mask: GradMask,
+        trusted: bool,
+    ) -> Result<()> {
         let (priors, gain) = model.prior_heads();
         let w = vector(&model.params).require_grad();
         let task_ids: Option<Vec<usize>> = model
@@ -2051,7 +2119,7 @@ impl Objective {
         if !self.shared_critic.is_empty() && dvalues.iter().any(|&v| v != 0.) {
             let weights = vector(&model.params).require_grad();
             let states = rows.iter().map(|r| &r.behavior.state).collect::<Vec<_>>();
-            let enc = model.encode(&states, &layout, &weights, true)?;
+            let enc = model.encode(&states, layout, &weights, true)?;
             let values = if let Some(cols) = enc.value_cols {
                 let n_tasks = cols.dims()[1];
                 let dev = weights.device();

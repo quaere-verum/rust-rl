@@ -542,16 +542,16 @@ impl Model {
     }
     /// Exact pre-softmax scores, including fixed candidate biases.
     pub fn logits(&self, t: &Trace) -> Result<Vec<Vec<f64>>> {
-        Ok(self
-            .replay_with_scores(
-                &[t],
-                &vec_on(&self.params, &infer_device()),
-                true,
-                false,
-                false,
-            )?
-            .logits
-            .remove(0))
+        ensure(t.schema == self.schema, "lane count or schema mismatch")?;
+        let (_, mut logits) = self.infer_with_tasks(
+            &[&t.state],
+            &[],
+            None,
+            Selection::Recorded(&[t], true),
+            false,
+            false,
+        )?;
+        Ok(logits.remove(0))
     }
     /// Gradient of the sum of weighted joint log probabilities. Weights
     /// are held constant and no division by the row count is performed.
