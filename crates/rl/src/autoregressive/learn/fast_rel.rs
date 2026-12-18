@@ -1135,11 +1135,10 @@ pub(super) fn accumulate(
                 for (dst, &x) in obj.shared_critic.iter_mut().zip(&sc.dw[..shared_len]) {
                     *dst += f64::from(x);
                 }
-                for (dst, &x) in obj.grads[..shared_len].iter_mut().zip(&sc.dw[..shared_len]) {
-                    *dst += f64::from(x);
-                }
+                // Keep `sc.dctx` intact and clear only `sc.dw[..shared_len]` so the combined
+                // encoder backward below produces the exact same `f32` rounding as `split_shared = false`
+                // (preserving bitwise parity between `frozen_gradient` and `frozen_update`).
                 sc.dw[..shared_len].fill(0.0);
-                sc.dctx.fill(0.0);
             }
         }
 
@@ -1365,7 +1364,7 @@ pub(super) fn accumulate(
             }
         }
 
-        if any_dscore || (any_dvalue && !split_shared) {
+        if any_dscore || any_dvalue {
             encoder_backward(
                 sc,
                 rows,
