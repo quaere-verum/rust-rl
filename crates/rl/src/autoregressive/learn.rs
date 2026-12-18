@@ -1798,12 +1798,14 @@ impl Model {
     }
     pub fn evaluate(&self, trace: &Trace) -> Result<Trace> {
         ensure(trace.schema == self.schema, "lane count or schema mismatch")?;
+        // Validate recorded choices before either inference backend indexes the support.
+        trace.check()?;
         let (mut traces, _) = self.infer_with_tasks(
             &[&trace.state],
             &[],
             None,
             Selection::Recorded(&[trace], false),
-            false,
+            true,
             true,
         )?;
         Ok(traces.remove(0))

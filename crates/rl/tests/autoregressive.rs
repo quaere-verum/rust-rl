@@ -867,7 +867,20 @@ fn relational_encoder_film_transformer_separate_critic_and_checkpoints() -> Resu
                 .flat_map(|(_, r)| r)
                 .collect::<Vec<_>>();
             assert_eq!(flat, (0..c.total).collect::<Vec<_>>());
-            assert_eq!(split.evaluate(&t_p[2])?, t_p[2]);
+            // Batch replay and the separate critic both use Burn. Check exact parity
+            // there, then compare with force(), which may use the fused CPU kernel.
+            let shared = base.evaluate_batch(std::slice::from_ref(&t_p[2]))?;
+            assert_eq!(split.evaluate(&t_p[2])?, shared[0]);
+            assert_eq!(shared[0].tokens(), t_p[2].tokens());
+            close(shared[0].log_prob, t_p[2].log_prob, 1e-6);
+            close(shared[0].value, t_p[2].value, 1e-6);
+            for (a, b) in shared[0].choices.iter().zip(&t_p[2].choices) {
+                assert_eq!(a.candidates, b.candidates);
+                assert_eq!(a.probabilities.len(), b.probabilities.len());
+                for (&x, &y) in a.probabilities.iter().zip(&b.probabilities) {
+                    close(x, y, 1e-6);
+                }
+            }
 
             let eps = vec![
                 vec![step(&t_p[2], Reward::One(1.), None)],
