@@ -153,6 +153,7 @@ impl State {
         Ok(())
     }
 }
+#[cfg(feature = "neural")]
 fn check_support(s: &Schema, state: &State, candidates: &[Candidate]) -> Result<()> {
     let first = candidates
         .first()
