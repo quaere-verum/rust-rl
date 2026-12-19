@@ -703,6 +703,40 @@ mod tests {
                     .expect("present in exhaustive tree");
                 assert!((p.log_prob - ref_p.log_prob).abs() < 2e-5);
             }
+
+            // Verify `value_task_batch` matches `value_task` across states.
+            let batch_vals = m.value_task_batch(&[&st, &st], 1)?;
+            assert_eq!(batch_vals.len(), 2);
+            assert!((batch_vals[0] - full.value).abs() < 1e-6);
+            assert!((batch_vals[1] - full.value).abs() < 1e-6);
+
+            // Verify `decode_tokens` matches `sample` / `sample_batch_with_temperature`
+            // bit-for-bit on decoded tokens AND RNG state across greedy, T=1.0, and T=0.7.
+            let mut rng_g1 = 12345u64;
+            let mut rng_g2 = 12345u64;
+            let t_g1 = m.sample(&st, &prov, &mut rng_g1, true)?.tokens();
+            let t_g2 = m.decode_tokens(&st, &prov, &mut rng_g2, 1.0, true)?;
+            assert_eq!(t_g1, t_g2);
+            assert_eq!(rng_g1, rng_g2);
+
+            for temp in [1.0, 0.7] {
+                for seed in 0..8u64 {
+                    let mut r1 = 900 + seed;
+                    let mut r2 = 900 + seed;
+                    let t1 = m
+                        .sample_batch_with_temperature(
+                            std::slice::from_ref(&st),
+                            std::slice::from_ref(&prov),
+                            std::slice::from_mut(&mut r1),
+                            temp,
+                        )?
+                        .remove(0)
+                        .tokens();
+                    let t2 = m.decode_tokens(&st, &prov, &mut r2, temp, false)?;
+                    assert_eq!(t1, t2, "decode_tokens mismatch at T={temp} seed={seed}");
+                    assert_eq!(r1, r2, "decode_tokens RNG mismatch at T={temp} seed={seed}");
+                }
+            }
         }
         Ok(())
     }

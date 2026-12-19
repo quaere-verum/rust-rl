@@ -9,7 +9,9 @@ use crate::planning::{ActionEstimate, PlanStatus, PlanningBudget, PlanningWork};
 use crate::{Error, Result};
 use rand::Rng;
 use rand_chacha::ChaCha8Rng;
+use std::collections::VecDeque;
 use std::num::NonZeroU16;
+use std::time::Instant;
 mod bellman;
 mod control;
 mod halving;
@@ -18,7 +20,7 @@ pub(crate) use control::Controls;
 pub use control::{Backup, RootSelection, SearchStrategy, TreeSelection};
 use halving::SequentialHalving;
 
-pub(super) const MAX_TREE_DEPTH: u16 = 256;
+pub(super) const MAX_TREE_DEPTH: u16 = 2048;
 const MAX_TRANSITIONS: u32 = 1_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -56,6 +58,97 @@ pub struct Search<A, O> {
     pub status: PlanStatus,
     pub failure: Option<String>,
     pub work: PlanningWork,
+    /// Number of trajectories that reached `config.max_depth` without terminating
+    /// (`next == None`) or hitting a configured `ValueCutoff`.
+    pub truncated_rollouts: u32,
+    /// Number of `ValueGuide` evaluations invoked at configured value cutoffs.
+    pub value_evals: u32,
+}
+
+/// Persistent arena-backed POMCP tree supporting subtree reuse across sequential
+/// factual decisions when the realized `(action, observation)` branch was explored.
+pub struct PomcpTree<A, O> {
+    nodes: Vec<Node<A, O>>,
+}
+
+impl<A, O> Default for PomcpTree<A, O> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<A, O> PomcpTree<A, O> {
+    pub fn new() -> Self {
+        Self { nodes: Vec::new() }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn clear(&mut self) {
+        self.nodes.clear();
+    }
+
+    /// Re-root the arena on the explored child for `(action, observation)` using
+    /// topological BFS compaction (`parent_idx < child_idx`). Returns `true` on
+    /// a subtree hit and clears the arena on a miss.
+    pub fn advance(&mut self, action: &A, observation: &O) -> bool
+    where
+        A: PartialEq,
+        O: PartialEq,
+    {
+        let Some(root) = self.nodes.first() else {
+            return false;
+        };
+        let Some(edge) = root.edges.iter().find(|e| e.action == *action) else {
+            self.nodes.clear();
+            return false;
+        };
+        let Some(&(_, child_root)) = edge.children.iter().find(|(o, _)| *o == *observation) else {
+            self.nodes.clear();
+            return false;
+        };
+        let n = self.nodes.len();
+        let mut remap = vec![None; n];
+        let mut order = Vec::new();
+        let mut queue = VecDeque::new();
+        remap[child_root] = Some(0);
+        order.push(child_root);
+        queue.push_back(child_root);
+        while let Some(old_idx) = queue.pop_front() {
+            for edge in &self.nodes[old_idx].edges {
+                for &(_, c) in &edge.children {
+                    if remap[c].is_none() {
+                        let next_id = order.len();
+                        remap[c] = Some(next_id);
+                        order.push(c);
+                        queue.push_back(c);
+                    }
+                }
+            }
+        }
+        let mut slots: Vec<Option<Node<A, O>>> = self.nodes.drain(..).map(Some).collect();
+        let mut compacted = Vec::with_capacity(order.len());
+        for old_idx in order {
+            let mut node = slots[old_idx].take().expect("reachable node");
+            for edge in &mut node.edges {
+                for (_, c) in &mut edge.children {
+                    *c = remap[*c].expect("mapped child");
+                }
+                if let Some(b) = edge.bellman.as_mut() {
+                    b.remap(&remap);
+                }
+            }
+            compacted.push(node);
+        }
+        self.nodes = compacted;
+        true
+    }
 }
 
 impl<A, O> Search<A, O> {
@@ -239,7 +332,21 @@ pub(crate) fn search_impl<G: PredictiveModel>(
     config: Config,
     budget: PlanningBudget,
     rng: &mut ChaCha8Rng,
+    controls: Controls<'_, G::Context, G::Action>,
+) -> Result<Search<G::Action, G::Observation>> {
+    search_impl_with_tree(model, root, feasible, config, budget, rng, controls, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn search_impl_with_tree<G: PredictiveModel>(
+    model: &G,
+    root: &G::Context,
+    feasible: &[G::Action],
+    config: Config,
+    budget: PlanningBudget,
+    rng: &mut ChaCha8Rng,
     mut controls: Controls<'_, G::Context, G::Action>,
+    mut reuse_tree: Option<&mut PomcpTree<G::Action, G::Observation>>,
 ) -> Result<Search<G::Action, G::Observation>> {
     let PlanningBudget::Simulations {
         trajectories,
@@ -274,8 +381,13 @@ pub(crate) fn search_impl<G: PredictiveModel>(
         status: PlanStatus::NoAction,
         failure: None,
         work: PlanningWork::default(),
+        truncated_rollouts: 0,
+        value_evals: 0,
     };
     if feasible.is_empty() {
+        if let Some(store) = reuse_tree {
+            store.clear();
+        }
         return Ok(result);
     }
     let mut scratch = Vec::new();
@@ -285,16 +397,38 @@ pub(crate) fn search_impl<G: PredictiveModel>(
             "POMCP root action is outside the model's legal support".into(),
         ));
     }
-    let root_prior = node_prior(&mut controls, root, feasible)?;
-    let mut tree = vec![Node::new(feasible, root_prior.as_deref())];
+    let mut tree = if let Some(store) = reuse_tree.as_deref_mut()
+        && let Some(existing_root) = store.nodes.first()
+        && existing_root.edges.len() == feasible.len()
+        && existing_root
+            .edges
+            .iter()
+            .zip(feasible)
+            .all(|(edge, action)| edge.action == *action)
+    {
+        let existing = std::mem::take(&mut store.nodes);
+        result.work.cache_hits = existing.len() as u32;
+        existing
+    } else {
+        let root_prior = node_prior(&mut controls, root, feasible)?;
+        result.work.expansions = 1;
+        vec![Node::new(feasible, root_prior.as_deref())]
+    };
     let mut halving = (controls.strategy.root_selection == RootSelection::SequentialHalving)
         .then(|| SequentialHalving::new(feasible.len(), trajectories.get()));
     let tree_layers = controls.tree_layers.unwrap_or(config.max_depth).get();
     let mut path = Vec::new();
-    result.work.expansions = 1;
+    let start_time = controls.max_duration.map(|_| Instant::now());
     // A rejected model call leaves the supplied stream untouched.
     let mut candidate_rng = rng.clone();
     'simulation: for _ in 0..trajectories.get() {
+        if result.work.simulations > 0
+            && let (Some(start), Some(limit)) = (start_time, controls.max_duration)
+            && start.elapsed() >= limit
+        {
+            result.status = PlanStatus::Exhausted;
+            break;
+        }
         if result.work.transitions == transitions.get() {
             result.status = PlanStatus::Exhausted;
             break;
@@ -316,6 +450,14 @@ pub(crate) fn search_impl<G: PredictiveModel>(
             if let Some((cutoff, leaf)) = controls.cutoff.as_mut()
                 && depth >= *cutoff
             {
+                if controls
+                    .max_value_evals
+                    .is_some_and(|cap| result.value_evals >= cap.get())
+                {
+                    result.status = PlanStatus::Exhausted;
+                    break 'simulation;
+                }
+                result.value_evals += 1;
                 match leaf(&context, config.max_depth.get() - depth) {
                     Ok(estimate) if estimate.is_finite() => value = estimate,
                     Ok(_) => return Ok(result.failed("POMCP cutoff returned a nonfinite value")),
@@ -416,8 +558,11 @@ pub(crate) fn search_impl<G: PredictiveModel>(
             let Some(after) = next.next else {
                 break;
             };
-            if controls.require_terminal && depth + 1 == config.max_depth.get() {
-                return Ok(result.failed("POMCP trajectory violated its termination bound"));
+            if depth + 1 == config.max_depth.get() {
+                if controls.require_terminal {
+                    return Ok(result.failed("POMCP trajectory violated its termination bound"));
+                }
+                result.truncated_rollouts += 1;
             }
             context = after;
             node = None;
@@ -535,6 +680,9 @@ pub(crate) fn search_impl<G: PredictiveModel>(
                 Some((outcome, node.edges[choice].action.clone()))
             })
             .collect();
+    }
+    if let Some(store) = reuse_tree {
+        store.nodes = tree;
     }
     Ok(result)
 }

@@ -7,9 +7,10 @@ use crate::{
     core::ensure,
     planning::pomcp::{self, Controls, RolloutDecision, RolloutStep},
 };
-pub use pomcp::{Backup, RootSelection, SearchStrategy, TreeSelection};
+pub use pomcp::{Backup, PomcpTree, RootSelection, SearchStrategy, TreeSelection};
 use rand_chacha::ChaCha8Rng;
 use std::num::{NonZeroU16, NonZeroU32};
+use std::time::Duration;
 
 /// An explicit computation cutoff before the declared semantic horizon.
 pub struct ValueCutoff<'a, C> {
@@ -29,6 +30,13 @@ pub struct SearchOptions<'a, C, A> {
     /// Counts root and every inserted history node. At the cap, a needed new
     /// node stops search and discards the incomplete trajectory.
     pub max_expansions: Option<NonZeroU32>,
+    /// Optional cap on tree expansion depth (`Some(1)` = root-only Flat MC /
+    /// Sequential Halving with zero interior tree expansions).
+    pub tree_layers: Option<NonZeroU16>,
+    /// Optional anytime wall-clock limit checked between simulations (after at least 1).
+    pub max_duration: Option<Duration>,
+    /// Optional cap on leaf `ValueGuide` evaluations at `ValueCutoff`.
+    pub max_value_evals: Option<NonZeroU32>,
 }
 impl<'a, C, A> SearchOptions<'a, C, A> {
     pub fn new(returns: PlanningReturns) -> Self {
@@ -39,6 +47,9 @@ impl<'a, C, A> SearchOptions<'a, C, A> {
             rollout_policy: false,
             value: None,
             max_expansions: None,
+            tree_layers: None,
+            max_duration: None,
+            max_value_evals: None,
         }
     }
 
@@ -87,6 +98,22 @@ pub fn search_with_strategy<G: PredictiveModel>(
     budget: PlanningBudget,
     rng: &mut ChaCha8Rng,
     options: StrategicSearchOptions<'_, G::Context, G::Action>,
+) -> Result<pomcp::Search<G::Action, G::Observation>> {
+    search_with_strategy_and_tree(model, root, feasible, config, budget, rng, options, None)
+}
+
+/// Same as `search_with_strategy`, optionally reusing a persistent `PomcpTree`
+/// arena across sequential factual decisions.
+#[allow(clippy::too_many_arguments)]
+pub fn search_with_strategy_and_tree<G: PredictiveModel>(
+    model: &G,
+    root: &G::Context,
+    feasible: &[G::Action],
+    config: pomcp::Config,
+    budget: PlanningBudget,
+    rng: &mut ChaCha8Rng,
+    options: StrategicSearchOptions<'_, G::Context, G::Action>,
+    reuse_tree: Option<&mut PomcpTree<G::Action, G::Observation>>,
 ) -> Result<pomcp::Search<G::Action, G::Observation>> {
     let StrategicSearchOptions {
         guidance: options,
@@ -159,6 +186,9 @@ pub fn search_with_strategy<G: PredictiveModel>(
         selection: options.selection,
         strategy,
         max_expansions: options.max_expansions,
+        tree_layers: options.tree_layers,
+        max_duration: options.max_duration,
+        max_value_evals: options.max_value_evals,
         ..Default::default()
     };
     if puct {
@@ -170,5 +200,7 @@ pub fn search_with_strategy<G: PredictiveModel>(
     if let Some(value) = &options.value {
         controls.cutoff = Some((value.depth.get(), &mut leaf));
     }
-    pomcp::search_impl(model, root, feasible, config, budget, rng, controls)
+    pomcp::search_impl_with_tree(
+        model, root, feasible, config, budget, rng, controls, reuse_tree,
+    )
 }

@@ -770,3 +770,132 @@ fn direct_sampled_search_validates_the_declared_gamma_before_using_rng() {
     );
     assert_eq!(serde_json::to_value(&rng).unwrap(), before);
 }
+
+#[test]
+fn flat_tree_layers_wall_clock_value_cap_truncation_and_subtree_reuse() {
+    use std::time::Duration;
+
+    // 1. Root-only Flat MC (`tree_layers = Some(1)`) expands ONLY the root node.
+    let advice = Advice {
+        calls: Cell::new(0),
+        misleading: false,
+    };
+    let flat = guidance::search_with_strategy(
+        &TwoDoors,
+        &Context::Root,
+        &root(),
+        config(),
+        budget(64, 256),
+        &mut ChaCha8Rng::seed_from_u64(42),
+        SearchOptions {
+            selection: TreeSelection::Puct { exploration: 1.0 },
+            policy: Some(&advice),
+            tree_layers: Some(NonZeroU16::MIN),
+            ..options()
+        }
+        .with_strategy(SearchStrategy {
+            backup: Backup::MonteCarloMean,
+            root_selection: RootSelection::SequentialHalving,
+        }),
+    )
+    .unwrap();
+    assert_eq!(flat.work.expansions, 1);
+    assert_eq!(advice.calls.get(), 1);
+    assert_eq!(flat.work.simulations, 64);
+
+    // 2. `max_value_evals` bounds ValueCutoff evaluations cleanly.
+    let capped = guidance::search_with_options(
+        &TwoDoors,
+        &Context::Root,
+        &[Action::Scan],
+        config(),
+        budget(32, 64),
+        &mut ChaCha8Rng::seed_from_u64(5),
+        SearchOptions {
+            value: Some(ValueCutoff {
+                depth: NonZeroU16::MIN,
+                guide: &advice,
+            }),
+            max_value_evals: Some(NonZeroU32::new(7).unwrap()),
+            ..options()
+        },
+    )
+    .unwrap();
+    assert_eq!(capped.status, PlanStatus::Exhausted);
+    assert_eq!(capped.value_evals, 7);
+    assert_eq!(capped.work.simulations, 7);
+
+    // 3. `max_duration = ZERO` completes at least one anytime simulation and exhausts cleanly.
+    let timed = guidance::search_with_options(
+        &TwoDoors,
+        &Context::Root,
+        &root(),
+        config(),
+        budget(1024, 4096),
+        &mut ChaCha8Rng::seed_from_u64(9),
+        SearchOptions {
+            max_duration: Some(Duration::ZERO),
+            ..options()
+        },
+    )
+    .unwrap();
+    assert_eq!(timed.status, PlanStatus::Exhausted);
+    assert_eq!(timed.work.simulations, 1);
+    assert!(timed.action.is_some());
+
+    // 4. Truncated non-terminal rollouts are counted explicitly.
+    let trunc = search(
+        &TwoDoors,
+        &Context::Root,
+        &[Action::Scan],
+        Config {
+            max_depth: NonZeroU16::MIN,
+            ..config()
+        },
+        budget(8, 16),
+        &mut ChaCha8Rng::seed_from_u64(11),
+    )
+    .unwrap();
+    assert_eq!(trunc.truncated_rollouts, 8);
+
+    // 5. Subtree reuse (`PomcpTree::advance`) compacts and preserves Bellman + visit statistics.
+    let mut tree = PomcpTree::new();
+    let s1 = guidance::search_with_strategy_and_tree(
+        &TwoDoors,
+        &Context::Root,
+        &root(),
+        config(),
+        budget(64, 256),
+        &mut ChaCha8Rng::seed_from_u64(77),
+        options().with_strategy(SearchStrategy {
+            backup: Backup::Bellman,
+            root_selection: RootSelection::TreePolicy,
+        }),
+        Some(&mut tree),
+    )
+    .unwrap();
+    assert!(s1.work.expansions >= 2);
+    assert!(tree.len() >= 2);
+    assert!(tree.advance(&Action::Scan, &true));
+    assert_eq!(tree.len(), 1);
+    let next_ctx = Context::Reading(true);
+    let mut next_actions = Vec::new();
+    TwoDoors.actions(&next_ctx, &mut next_actions);
+    let s2 = guidance::search_with_strategy_and_tree(
+        &TwoDoors,
+        &next_ctx,
+        &next_actions,
+        config(),
+        budget(16, 64),
+        &mut ChaCha8Rng::seed_from_u64(78),
+        options().with_strategy(SearchStrategy {
+            backup: Backup::Bellman,
+            root_selection: RootSelection::TreePolicy,
+        }),
+        Some(&mut tree),
+    )
+    .unwrap();
+    assert_eq!(s2.work.cache_hits, 1);
+    assert_eq!(s2.work.expansions, 0);
+    assert!(s2.action.is_some());
+}

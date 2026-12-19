@@ -52,6 +52,12 @@ impl BellmanEdge {
             sum + mass * continuation
         })
     }
+
+    pub(super) fn remap(&mut self, map: &[Option<usize>]) {
+        for branch in &mut self.branches {
+            branch.child = map[branch.child].expect("compacted Bellman child index");
+        }
+    }
 }
 
 pub(super) fn running_mean(mean: f64, value: f64, visits: u32) -> f64 {

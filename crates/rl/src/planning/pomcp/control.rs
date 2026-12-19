@@ -2,6 +2,7 @@
 use super::{RolloutDecision, RolloutStep};
 use crate::Result;
 use std::num::{NonZeroU16, NonZeroU32};
+use std::time::Duration;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub enum TreeSelection {
@@ -55,6 +56,8 @@ pub(crate) struct Controls<'a, C, A> {
     pub tree_layers: Option<NonZeroU16>,
     pub require_terminal: bool,
     pub rollout_prior: Option<Prior<'a, C, A>>,
+    pub max_duration: Option<Duration>,
+    pub max_value_evals: Option<NonZeroU32>,
 }
 impl<C, A> Default for Controls<'_, C, A> {
     fn default() -> Self {
@@ -68,6 +71,8 @@ impl<C, A> Default for Controls<'_, C, A> {
             tree_layers: None,
             require_terminal: false,
             rollout_prior: None,
+            max_duration: None,
+            max_value_evals: None,
         }
     }
 }

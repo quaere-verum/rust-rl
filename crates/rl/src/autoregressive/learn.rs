@@ -1053,6 +1053,88 @@ impl Model {
         };
         Ok(self.unnorm_value(task, raw))
     }
+
+    /// Evaluate the PopArt-denormalized scalar critic value for a batch of states
+    /// under `task` in a single layout pass (reusing `fast_rel` scratch when active).
+    pub fn value_task_batch(&self, states: &[&State], task: usize) -> Result<Vec<f64>> {
+        if states.is_empty() {
+            return Ok(Vec::new());
+        }
+        let layout = self.layout()?;
+        ensure(
+            layout.counts.total == self.params.len(),
+            "network parameter mismatch",
+        )?;
+        if let Some(rel) = &layout.relational
+            && self.uses_fast_rel(&layout)
+        {
+            return fast_rel::value_infer_batch(self, &layout, rel, states, task);
+        }
+        let enc = self.encode(
+            states,
+            &layout,
+            &vec_on(&self.params, &infer_device()),
+            false,
+        )?;
+        let raw_vals: Vec<f32> = if let Some(cols) = enc.value_cols {
+            let k = self.popart.as_ref().map_or(0, |p| p.task_index(task));
+            to_vec(cols.narrow(1, k, 1).reshape([states.len()]))?
+        } else {
+            to_vec(enc.value)?
+        };
+        Ok(raw_vals
+            .into_iter()
+            .map(|r| self.unnorm_value(task, f64::from(r)))
+            .collect())
+    }
+
+    /// Lightweight single-state autoregressive token decoding for planning rollouts.
+    /// Avoids cloning `State`, `Schema`, or per-step candidate lists while preserving
+    /// exact token and RNG parity with `sample` / `sample_batch_with_temperature`.
+    pub fn decode_tokens(
+        &self,
+        state: &State,
+        provider: &dyn Provider,
+        rng: &mut u64,
+        temperature: f64,
+        greedy: bool,
+    ) -> Result<Vec<Token>> {
+        ensure(
+            greedy || (temperature.is_finite() && temperature > 0.),
+            "non-positive decode temperature",
+        )?;
+        let layout = self.layout()?;
+        ensure(
+            layout.counts.total == self.params.len(),
+            "network parameter mismatch",
+        )?;
+        if let Some(rel) = &layout.relational
+            && self.uses_fast_rel(&layout)
+        {
+            return fast_rel::decode_single_infer(
+                self,
+                &layout,
+                rel,
+                state,
+                provider,
+                rng,
+                temperature,
+                greedy,
+            );
+        }
+        let mut pending = [*rng];
+        let selection = if greedy {
+            Selection::Greedy
+        } else if temperature == 1.0 {
+            Selection::Draw(&mut pending)
+        } else {
+            Selection::DrawTemp(&mut pending, temperature)
+        };
+        let (traces, _) =
+            self.infer_with_tasks(&[state], &[provider], None, selection, false, true)?;
+        *rng = pending[0];
+        Ok(traces[0].tokens())
+    }
 }
 impl Checkpoint for Model {
     fn checkpoint(&self) -> Result<LearnerRecord> {

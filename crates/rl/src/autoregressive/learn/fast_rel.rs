@@ -64,6 +64,14 @@ struct Scratch {
     next_hidden: Vec<f32>,
     key_buf: Vec<f32>,
     q_buf: Vec<f32>,
+    // Lazy cached entity key projections (`e_all[ptr] @ keys_w[base_ent_row..]`)
+    ent_key_proj: Vec<f32>,
+    ent_key_ready: Vec<u32>,
+    ent_key_stamp: u32,
+    beam_probs: Vec<f64>,
+    beam_cand_keys: Vec<f32>,
+    beam_rec_in: Vec<f32>,
+    beam_rec_out: Vec<f32>,
 }
 
 #[derive(Default)]
@@ -197,6 +205,17 @@ fn ln_bwd_inplace(dy: &mut [f32], xhat: &[f32], inv: f32, gb: &[f32], dgb: &mut 
 }
 
 #[inline]
+fn linear_row_add_dense(x: &[f32], w: &[f32], n: usize, out: &mut [f32]) {
+    let out = &mut out[..n];
+    for (p, &av) in x.iter().enumerate() {
+        let brow = &w[p * n..p * n + n];
+        for (ov, &bv) in out.iter_mut().zip(brow) {
+            *ov += av * bv;
+        }
+    }
+}
+
+#[inline]
 fn linear_row(x: &[f32], mat: Mat, params: &[f32], out: &mut [f32], sparse: bool) {
     let k = mat.rows - 1;
     let n = mat.cols;
@@ -213,12 +232,7 @@ fn linear_row(x: &[f32], mat: Mat, params: &[f32], out: &mut [f32], sparse: bool
             }
         }
     } else {
-        for (p, &av) in x.iter().enumerate() {
-            let brow = &w[p * n..(p + 1) * n];
-            for (ov, &bv) in out.iter_mut().zip(brow) {
-                *ov += av * bv;
-            }
-        }
+        linear_row_add_dense(x, w, n, out);
     }
 }
 
@@ -2120,8 +2134,9 @@ pub(super) fn forward_infer(
     })
 }
 
-/// Encode one state on `SCRATCH` and return its unnormalized PopArt value for `task`.
+/// Encode one state on `SCRATCH` and optionally return its unnormalized PopArt value.
 /// Leaves `sc.slots[0..n_e]`, `sc.e_all[0..n_e * w]`, and `sc.cur_hidden[0..h]` populated.
+#[allow(clippy::too_many_arguments)]
 fn encode_single_infer(
     sc: &mut Scratch,
     model: &Model,
@@ -2129,6 +2144,7 @@ fn encode_single_infer(
     rel: &RelationalLayout,
     st: &State,
     task: usize,
+    compute_value: bool,
 ) -> Result<f64> {
     let s = &model.schema;
     let p = &model.params;
@@ -2245,10 +2261,42 @@ fn encode_single_infer(
         }
     }
     let hid = &mut sc.cur_hidden[..h];
-    linear_row(&sc.fusion_in, l.fusion, p, hid, false);
+    if pool_by_kind {
+        // Exact block-sparse fusion: skip empty entity-kind pooled slots whose entries are identically 0.0.
+        let fw = mat_slice(p, l.fusion);
+        let fk = l.fusion.rows - 1;
+        hid.copy_from_slice(&fw[fk * h..(fk + 1) * h]);
+        linear_row_add_dense(&sc.fusion_in[..2 * w], &fw[..2 * w * h], h, hid);
+        for (k, &cnt) in sc.kind_counts.iter().enumerate() {
+            if cnt > 0 {
+                let start = 2 * w + k * w;
+                linear_row_add_dense(
+                    &sc.fusion_in[start..start + w],
+                    &fw[start * h..(start + w) * h],
+                    h,
+                    hid,
+                );
+            }
+        }
+        for (k, &cnt) in sc.kind_counts.iter().enumerate() {
+            if cnt > 0 {
+                let row = cnt_off + k;
+                let av = sc.fusion_in[row];
+                let brow = &fw[row * h..(row + 1) * h];
+                for (ov, &bv) in hid.iter_mut().zip(brow) {
+                    *ov += av * bv;
+                }
+            }
+        }
+    } else {
+        linear_row(&sc.fusion_in, l.fusion, p, hid, false);
+    }
     ln_fwd_infer(hid, ln_ctx);
     for v in hid.iter_mut() {
         *v = silu_f32(*v);
+    }
+    if !compute_value {
+        return Ok(0.0);
     }
     linear_row(hid, rel.critic_hidden, p, &mut sc.vh0, false);
     for v in &mut sc.vh0 {
@@ -2288,7 +2336,324 @@ pub(super) fn value_infer(
 ) -> Result<f64> {
     SCRATCH.with(|cell| {
         let sc = &mut *cell.borrow_mut();
-        encode_single_infer(sc, model, l, rel, st, task)
+        encode_single_infer(sc, model, l, rel, st, task, true)
+    })
+}
+
+pub(super) fn value_infer_batch(
+    model: &Model,
+    l: &Layout,
+    rel: &RelationalLayout,
+    states: &[&State],
+    task: usize,
+) -> Result<Vec<f64>> {
+    SCRATCH.with(|cell| {
+        let sc = &mut *cell.borrow_mut();
+        let mut out = Vec::with_capacity(states.len());
+        for &st in states {
+            out.push(encode_single_infer(sc, model, l, rel, st, task, true)?);
+        }
+        Ok(out)
+    })
+}
+
+/// Reset the lazy per-entity key projection cache in O(1) via generation stamp.
+#[inline]
+fn reset_ent_key_cache(sc: &mut Scratch, num_entities: usize, h: usize) {
+    let need = num_entities * h;
+    if sc.ent_key_proj.len() < need {
+        sc.ent_key_proj.resize(need, 0.0);
+    }
+    if sc.ent_key_ready.len() < num_entities {
+        sc.ent_key_ready.resize(num_entities, 0);
+    }
+    sc.ent_key_stamp = sc.ent_key_stamp.wrapping_add(1);
+    if sc.ent_key_stamp == 0 {
+        sc.ent_key_ready.fill(0);
+        sc.ent_key_stamp = 1;
+    }
+}
+
+/// Add the entity embedding contribution `e_all[ptr] @ keys_w[base_ent_row..]`
+/// into `key_buf`, computing and caching the projection on first access.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn add_cached_ent_key(
+    key_buf: &mut [f32],
+    ptr: usize,
+    w: usize,
+    h: usize,
+    base_ent_row: usize,
+    e_all: &[f32],
+    keys_w: &[f32],
+    ent_key_proj: &mut [f32],
+    ent_key_ready: &mut [u32],
+    stamp: u32,
+) {
+    let off = ptr * h;
+    if ent_key_ready[ptr] != stamp {
+        let dst = &mut ent_key_proj[off..off + h];
+        dst.fill(0.0);
+        let emb = &e_all[ptr * w..(ptr + 1) * w];
+        linear_row_add_dense(
+            emb,
+            &keys_w[base_ent_row * h..(base_ent_row + w) * h],
+            h,
+            dst,
+        );
+        ent_key_ready[ptr] = stamp;
+    }
+    let cached = &ent_key_proj[off..off + h];
+    for (ov, &cv) in key_buf.iter_mut().zip(cached) {
+        *ov += cv;
+    }
+}
+
+/// Zero-trace single-state autoregressive token decoder for fast learned planning
+/// rollouts. Matches `sample` / `sample_batch_with_temperature` bit-for-bit on
+/// tokens and RNG advancement while avoiding `State`/`Schema`/`Choice` cloning.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn decode_single_infer(
+    model: &Model,
+    l: &Layout,
+    rel: &RelationalLayout,
+    st: &State,
+    provider: &dyn Provider,
+    rng: &mut u64,
+    temperature: f64,
+    greedy: bool,
+) -> Result<Vec<Token>> {
+    let s = &model.schema;
+    let p = &model.params;
+    let w = model.network.width;
+    let h = model.network.head;
+    let (priors, gain) = model.prior_heads();
+    let inv_sqrt_h = 1.0 / (h as f32).sqrt();
+    let keys_w = mat_slice(p, l.keys);
+    let keys_b = &keys_w[(l.keys.rows - 1) * h..];
+    let ln_k = mat_slice(p, rel.ln_k);
+    let ln_q = mat_slice(p, rel.ln_q);
+    let ln_rec = mat_slice(p, rel.ln_rec);
+    let query_w = mat_slice(p, l.query);
+    let base_ent_row = s.candidate + s.heads;
+
+    SCRATCH.with(|cell| -> Result<Vec<Token>> {
+        let sc = &mut *cell.borrow_mut();
+        let _ = encode_single_infer(sc, model, l, rel, st, 0, false)?;
+        let num_entities = sc.slots.len();
+        reset_ent_key_cache(sc, num_entities, h);
+        let stamp = sc.ent_key_stamp;
+
+        let mut tokens = Vec::with_capacity(s.max_len.min(8));
+        sc.q_buf.resize(h, 0.0);
+        sc.key_buf.resize(h, 0.0);
+        sc.beam_rec_in.resize(2 * h, 0.0);
+        sc.beam_rec_out.resize(h, 0.0);
+        let mut local_rng = *rng;
+
+        for depth in 0..=s.max_len {
+            match provider.next(&tokens)? {
+                Support::Complete => {
+                    ensure(depth > 0, "empty completed action")?;
+                    *rng = local_rng;
+                    return Ok(tokens);
+                }
+                Support::Terminal => {
+                    return Err(Error::Action("terminal provider in decode_tokens".into()));
+                }
+                Support::More(mut cs) => {
+                    ensure(depth < s.max_len, "action exceeded schema bound")?;
+                    check_support_sorted(s, &sc.slots, &cs)?;
+                    cs.sort_unstable_by_key(|c| c.token);
+                    ensure(
+                        cs.windows(2).all(|pr| pr[0].token < pr[1].token),
+                        "duplicate candidate binding",
+                    )?;
+                    let head = cs[0].token.head;
+                    let n = cs.len();
+                    let head_wrow = &keys_w
+                        [(s.candidate + head as usize) * h..(s.candidate + head as usize + 1) * h];
+
+                    let chosen_idx = if n == 1 {
+                        // Singleton: no RNG draw needed, compute key once for recurrence.
+                        let cand = &cs[0];
+                        sc.key_buf.copy_from_slice(keys_b);
+                        for (ov, &hv) in sc.key_buf.iter_mut().zip(head_wrow) {
+                            *ov += hv;
+                        }
+                        for (col, &fv) in cand.features.iter().enumerate() {
+                            if fv == 0.0 {
+                                continue;
+                            }
+                            let wrow = &keys_w[col * h..(col + 1) * h];
+                            for (ov, &wv) in sc.key_buf.iter_mut().zip(wrow) {
+                                *ov += fv * wv;
+                            }
+                        }
+                        if let Value::Entity(k) = cand.token.value {
+                            let ptr = lookup_entity(&sc.slots, k)?;
+                            add_cached_ent_key(
+                                &mut sc.key_buf,
+                                ptr,
+                                w,
+                                h,
+                                base_ent_row,
+                                &sc.e_all,
+                                keys_w,
+                                &mut sc.ent_key_proj,
+                                &mut sc.ent_key_ready,
+                                stamp,
+                            );
+                        }
+                        ln_fwd_infer(&mut sc.key_buf, ln_k);
+                        sc.beam_rec_in[h..2 * h].copy_from_slice(&sc.key_buf);
+                        0usize
+                    } else {
+                        let qrow = &query_w[head as usize * h..(head as usize + 1) * h];
+                        for c in 0..h {
+                            sc.q_buf[c] = sc.cur_hidden[c] + qrow[c];
+                        }
+                        ln_fwd_infer(&mut sc.q_buf, ln_q);
+                        let prior_idx = priors.binary_search(&head).ok();
+                        if let Some(pr) = prior_idx {
+                            let gs = &p[l.residual_heads.start + pr * h
+                                ..l.residual_heads.start + (pr + 1) * h];
+                            for c in 0..h {
+                                sc.q_buf[c] *= gs[c] * gain;
+                            }
+                        }
+                        let offsets = prior_idx.map(|pr| {
+                            let st_off = l.offsets.start + pr * l.offsets.cols;
+                            &p[st_off..st_off + l.offsets.cols]
+                        });
+                        sc.beam_probs.clear();
+                        sc.beam_cand_keys.clear();
+                        let mut best = 0usize;
+                        let mut best_lv = f64::NEG_INFINITY;
+                        for (j, cand) in cs.iter().enumerate() {
+                            sc.key_buf.copy_from_slice(keys_b);
+                            for (ov, &hv) in sc.key_buf.iter_mut().zip(head_wrow) {
+                                *ov += hv;
+                            }
+                            for (col, &fv) in cand.features.iter().enumerate() {
+                                if fv == 0.0 {
+                                    continue;
+                                }
+                                let wrow = &keys_w[col * h..(col + 1) * h];
+                                for (ov, &wv) in sc.key_buf.iter_mut().zip(wrow) {
+                                    *ov += fv * wv;
+                                }
+                            }
+                            let mut ent_ptr = usize::MAX;
+                            if let Value::Entity(k) = cand.token.value {
+                                let ptr = lookup_entity(&sc.slots, k)?;
+                                ent_ptr = ptr;
+                                add_cached_ent_key(
+                                    &mut sc.key_buf,
+                                    ptr,
+                                    w,
+                                    h,
+                                    base_ent_row,
+                                    &sc.e_all,
+                                    keys_w,
+                                    &mut sc.ent_key_proj,
+                                    &mut sc.ent_key_ready,
+                                    stamp,
+                                );
+                            }
+                            ln_fwd_infer(&mut sc.key_buf, ln_k);
+                            sc.beam_cand_keys.extend_from_slice(&sc.key_buf);
+
+                            let mut sc_val = dot_f32(&sc.q_buf, &sc.key_buf) * inv_sqrt_h;
+                            if let Some(ref ccfg) = model.context
+                                && ccfg.heads.binary_search(&head).is_ok()
+                            {
+                                let cw_ctx = mat_slice(p, l.context);
+                                let ccols = h + 1;
+                                let hid = &sc.cur_hidden[..h];
+                                let mut acc = 0.0_f32;
+                                let hrow = &cw_ctx[(s.candidate + head as usize) * ccols..];
+                                acc += dot_f32(&hrow[..h], hid) + hrow[h];
+                                for (col, &fv) in cand.features.iter().enumerate() {
+                                    if fv == 0.0 {
+                                        continue;
+                                    }
+                                    let crow = &cw_ctx[col * ccols..];
+                                    acc += fv * (dot_f32(&crow[..h], hid) + crow[h]);
+                                }
+                                if ent_ptr != usize::MAX {
+                                    let emb = &sc.e_all[ent_ptr * w..(ent_ptr + 1) * w];
+                                    for (c, &ev) in emb.iter().enumerate() {
+                                        let crow = &cw_ctx[(base_ent_row + c) * ccols..];
+                                        acc += ev * (dot_f32(&crow[..h], hid) + crow[h]);
+                                    }
+                                }
+                                sc_val += acc * ccfg.gain;
+                            }
+                            let adj = offsets.map_or(0.0_f64, |ws| {
+                                f64::from(gain)
+                                    * ws.iter()
+                                        .zip(&cand.features)
+                                        .map(|(&a, &bv)| f64::from(a) * f64::from(bv))
+                                        .sum::<f64>()
+                            });
+                            let mut lv = f64::from(sc_val) + cand.bias + adj;
+                            if !greedy && temperature != 1.0 {
+                                lv /= temperature;
+                            }
+                            if lv > best_lv {
+                                best_lv = lv;
+                                best = j;
+                            }
+                            sc.beam_probs.push(lv);
+                        }
+                        let idx = if greedy {
+                            ensure(best_lv.is_finite(), "nonfinite logits")?;
+                            best
+                        } else {
+                            let mx = sc.beam_probs[best];
+                            let mut sum = 0.0_f64;
+                            for x in &mut sc.beam_probs {
+                                *x = (*x - mx).exp();
+                                sum += *x;
+                            }
+                            ensure(sum.is_finite() && sum > 0.0, "nonfinite logits")?;
+                            for x in &mut sc.beam_probs {
+                                *x /= sum;
+                                ensure(*x > 0.0, "categorical probability underflow")?;
+                            }
+                            let mut r = random(&mut local_rng);
+                            sc.beam_probs
+                                .iter()
+                                .position(|pr| {
+                                    r -= pr;
+                                    r < 0.0
+                                })
+                                .unwrap_or(n - 1)
+                        };
+                        sc.beam_rec_in[h..2 * h]
+                            .copy_from_slice(&sc.beam_cand_keys[idx * h..(idx + 1) * h]);
+                        idx
+                    };
+
+                    tokens.push(cs[chosen_idx].token);
+                    sc.beam_rec_in[..h].copy_from_slice(&sc.cur_hidden[..h]);
+                    linear_row(
+                        &sc.beam_rec_in,
+                        l.recurrence,
+                        p,
+                        &mut sc.beam_rec_out,
+                        false,
+                    );
+                    for c in 0..h {
+                        sc.beam_rec_out[c] = sc.cur_hidden[c] + silu_f32(sc.beam_rec_out[c]);
+                    }
+                    ln_fwd_infer(&mut sc.beam_rec_out, ln_rec);
+                    sc.cur_hidden[..h].copy_from_slice(&sc.beam_rec_out);
+                }
+            }
+        }
+        Err(Error::Action("action exceeded schema bound".into()))
     })
 }
 
@@ -2312,18 +2677,6 @@ pub(super) fn beam_infer(
     let h = model.network.head;
     let (priors, gain) = model.prior_heads();
     let inv_sqrt_h = 1.0 / (h as f32).sqrt();
-
-    let (value, e_all, slots, init_hidden) = SCRATCH.with(|cell| -> Result<_> {
-        let sc = &mut *cell.borrow_mut();
-        let v = encode_single_infer(sc, model, l, rel, st, task)?;
-        Ok((
-            v,
-            sc.e_all.clone(),
-            sc.slots.clone(),
-            sc.cur_hidden[..h].to_vec(),
-        ))
-    })?;
-
     let keys_w = mat_slice(p, l.keys);
     let keys_b = &keys_w[(l.keys.rows - 1) * h..];
     let ln_k = mat_slice(p, rel.ln_k);
@@ -2332,214 +2685,235 @@ pub(super) fn beam_infer(
     let query_w = mat_slice(p, l.query);
     let base_ent_row = s.candidate + s.heads;
 
-    struct ActiveNode {
-        tokens: Vec<Token>,
-        hidden: Vec<f32>,
-        log_prob: f64,
-        anchor_ids: Vec<usize>,
-    }
+    SCRATCH.with(|cell| -> Result<BeamOutput> {
+        let sc = &mut *cell.borrow_mut();
+        let value = encode_single_infer(sc, model, l, rel, st, task, true)?;
+        let num_entities = sc.slots.len();
+        reset_ent_key_cache(sc, num_entities, h);
+        let stamp = sc.ent_key_stamp;
 
-    let mut active = vec![ActiveNode {
-        tokens: Vec::new(),
-        hidden: init_hidden,
-        log_prob: 0.0,
-        anchor_ids: (0..anchors.len()).collect(),
-    }];
-    let mut completed = Vec::new();
-    let mut exhaustive = true;
-    let mut q_buf = vec![0.0_f32; h];
-    let mut key_buf = vec![0.0_f32; h];
-    let mut rec_in = vec![0.0_f32; 2 * h];
-    let mut rec_out = vec![0.0_f32; h];
-    let mut cand_keys: Vec<f32> = Vec::new();
-
-    for depth in 0..=s.max_len {
-        if active.is_empty() {
-            break;
+        struct ActiveNode {
+            tokens: Vec<Token>,
+            hidden: Vec<f32>,
+            log_prob: f64,
+            anchor_ids: Vec<usize>,
         }
-        cand_keys.clear();
-        let mut live_parents: Vec<usize> = Vec::new();
-        let mut flat_offsets: Vec<usize> = Vec::new();
-        let mut all_children: Vec<BeamChild> = Vec::new();
 
-        for (p_idx, node) in active.iter().enumerate() {
-            match provider.next(&node.tokens)? {
-                Support::Complete => {
-                    ensure(depth > 0, "empty completed action")?;
-                    completed.push(ScoredPath {
-                        tokens: node.tokens.clone(),
-                        log_prob: node.log_prob,
-                    });
-                }
-                Support::Terminal => {
-                    return Err(Error::Action("terminal provider in beam_search".into()));
-                }
-                Support::More(mut cs) => {
-                    ensure(depth < s.max_len, "action exceeded schema bound")?;
-                    check_support_sorted(s, &slots, &cs)?;
-                    cs.sort_unstable_by_key(|c| c.token);
-                    ensure(
-                        cs.windows(2).all(|pr| pr[0].token < pr[1].token),
-                        "duplicate candidate binding",
-                    )?;
-                    let local_i = live_parents.len();
-                    live_parents.push(p_idx);
-                    flat_offsets.push(cand_keys.len() / h);
+        let mut active = vec![ActiveNode {
+            tokens: Vec::new(),
+            hidden: sc.cur_hidden[..h].to_vec(),
+            log_prob: 0.0,
+            anchor_ids: (0..anchors.len()).collect(),
+        }];
+        let mut completed = Vec::new();
+        let mut exhaustive = true;
+        sc.q_buf.resize(h, 0.0);
+        sc.key_buf.resize(h, 0.0);
+        sc.beam_rec_in.resize(2 * h, 0.0);
+        sc.beam_rec_out.resize(h, 0.0);
 
-                    let head = cs[0].token.head;
-                    let hid = &node.hidden;
-                    let qrow = &query_w[head as usize * h..(head as usize + 1) * h];
-                    for c in 0..h {
-                        q_buf[c] = hid[c] + qrow[c];
+        for depth in 0..=s.max_len {
+            if active.is_empty() {
+                break;
+            }
+            sc.beam_cand_keys.clear();
+            let mut live_parents: Vec<usize> = Vec::new();
+            let mut flat_offsets: Vec<usize> = Vec::new();
+            let mut all_children: Vec<BeamChild> = Vec::new();
+
+            for (p_idx, node) in active.iter().enumerate() {
+                match provider.next(&node.tokens)? {
+                    Support::Complete => {
+                        ensure(depth > 0, "empty completed action")?;
+                        completed.push(ScoredPath {
+                            tokens: node.tokens.clone(),
+                            log_prob: node.log_prob,
+                        });
                     }
-                    ln_fwd_infer(&mut q_buf, ln_q);
-                    let prior_idx = priors.binary_search(&head).ok();
-                    if let Some(pr) = prior_idx {
-                        let gs = &p[l.residual_heads.start + pr * h
-                            ..l.residual_heads.start + (pr + 1) * h];
+                    Support::Terminal => {
+                        return Err(Error::Action("terminal provider in beam_search".into()));
+                    }
+                    Support::More(mut cs) => {
+                        ensure(depth < s.max_len, "action exceeded schema bound")?;
+                        check_support_sorted(s, &sc.slots, &cs)?;
+                        cs.sort_unstable_by_key(|c| c.token);
+                        ensure(
+                            cs.windows(2).all(|pr| pr[0].token < pr[1].token),
+                            "duplicate candidate binding",
+                        )?;
+                        let local_i = live_parents.len();
+                        live_parents.push(p_idx);
+                        flat_offsets.push(sc.beam_cand_keys.len() / h);
+
+                        let head = cs[0].token.head;
+                        let hid = &node.hidden;
+                        let qrow = &query_w[head as usize * h..(head as usize + 1) * h];
                         for c in 0..h {
-                            q_buf[c] *= gs[c] * gain;
+                            sc.q_buf[c] = hid[c] + qrow[c];
                         }
-                    }
-                    let offsets = prior_idx.map(|pr| {
-                        let st_off = l.offsets.start + pr * l.offsets.cols;
-                        &p[st_off..st_off + l.offsets.cols]
-                    });
-                    let head_wrow = &keys_w
-                        [(s.candidate + head as usize) * h..(s.candidate + head as usize + 1) * h];
+                        ln_fwd_infer(&mut sc.q_buf, ln_q);
+                        let prior_idx = priors.binary_search(&head).ok();
+                        if let Some(pr) = prior_idx {
+                            let gs = &p[l.residual_heads.start + pr * h
+                                ..l.residual_heads.start + (pr + 1) * h];
+                            for c in 0..h {
+                                sc.q_buf[c] *= gs[c] * gain;
+                            }
+                        }
+                        let offsets = prior_idx.map(|pr| {
+                            let st_off = l.offsets.start + pr * l.offsets.cols;
+                            &p[st_off..st_off + l.offsets.cols]
+                        });
+                        let head_wrow = &keys_w[(s.candidate + head as usize) * h
+                            ..(s.candidate + head as usize + 1) * h];
 
-                    let n = cs.len();
-                    let mut probs = Vec::with_capacity(n);
-                    let mut best = 0usize;
-                    for (j, cand) in cs.iter().enumerate() {
-                        key_buf.copy_from_slice(keys_b);
-                        for (ov, &hv) in key_buf.iter_mut().zip(head_wrow) {
-                            *ov += hv;
-                        }
-                        for (col, &fv) in cand.features.iter().enumerate() {
-                            if fv == 0.0 {
-                                continue;
+                        sc.beam_probs.clear();
+                        let mut best = 0usize;
+                        for (j, cand) in cs.iter().enumerate() {
+                            sc.key_buf.copy_from_slice(keys_b);
+                            for (ov, &hv) in sc.key_buf.iter_mut().zip(head_wrow) {
+                                *ov += hv;
                             }
-                            let wrow = &keys_w[col * h..(col + 1) * h];
-                            for (ov, &wv) in key_buf.iter_mut().zip(wrow) {
-                                *ov += fv * wv;
-                            }
-                        }
-                        let mut ent_ptr = usize::MAX;
-                        if let Value::Entity(k) = cand.token.value {
-                            let ptr = lookup_entity(&slots, k)?;
-                            ent_ptr = ptr;
-                            let emb = &e_all[ptr * w..(ptr + 1) * w];
-                            for (c, &ev) in emb.iter().enumerate() {
-                                let wrow =
-                                    &keys_w[(base_ent_row + c) * h..(base_ent_row + c + 1) * h];
-                                for (ov, &wv) in key_buf.iter_mut().zip(wrow) {
-                                    *ov += ev * wv;
-                                }
-                            }
-                        }
-                        ln_fwd_infer(&mut key_buf, ln_k);
-                        cand_keys.extend_from_slice(&key_buf);
-
-                        let mut sc_val = dot_f32(&q_buf, &key_buf) * inv_sqrt_h;
-                        if let Some(ref ccfg) = model.context
-                            && ccfg.heads.binary_search(&head).is_ok()
-                        {
-                            let cw_ctx = mat_slice(p, l.context);
-                            let ccols = h + 1;
-                            let mut acc = 0.0_f32;
-                            let hrow = &cw_ctx[(s.candidate + head as usize) * ccols..];
-                            acc += dot_f32(&hrow[..h], hid) + hrow[h];
                             for (col, &fv) in cand.features.iter().enumerate() {
                                 if fv == 0.0 {
                                     continue;
                                 }
-                                let crow = &cw_ctx[col * ccols..];
-                                acc += fv * (dot_f32(&crow[..h], hid) + crow[h]);
-                            }
-                            if ent_ptr != usize::MAX {
-                                let emb = &e_all[ent_ptr * w..(ent_ptr + 1) * w];
-                                for (c, &ev) in emb.iter().enumerate() {
-                                    let crow = &cw_ctx[(base_ent_row + c) * ccols..];
-                                    acc += ev * (dot_f32(&crow[..h], hid) + crow[h]);
+                                let wrow = &keys_w[col * h..(col + 1) * h];
+                                for (ov, &wv) in sc.key_buf.iter_mut().zip(wrow) {
+                                    *ov += fv * wv;
                                 }
                             }
-                            sc_val += acc * ccfg.gain;
+                            let mut ent_ptr = usize::MAX;
+                            if let Value::Entity(k) = cand.token.value {
+                                let ptr = lookup_entity(&sc.slots, k)?;
+                                ent_ptr = ptr;
+                                add_cached_ent_key(
+                                    &mut sc.key_buf,
+                                    ptr,
+                                    w,
+                                    h,
+                                    base_ent_row,
+                                    &sc.e_all,
+                                    keys_w,
+                                    &mut sc.ent_key_proj,
+                                    &mut sc.ent_key_ready,
+                                    stamp,
+                                );
+                            }
+                            ln_fwd_infer(&mut sc.key_buf, ln_k);
+                            sc.beam_cand_keys.extend_from_slice(&sc.key_buf);
+
+                            let mut sc_val = dot_f32(&sc.q_buf, &sc.key_buf) * inv_sqrt_h;
+                            if let Some(ref ccfg) = model.context
+                                && ccfg.heads.binary_search(&head).is_ok()
+                            {
+                                let cw_ctx = mat_slice(p, l.context);
+                                let ccols = h + 1;
+                                let mut acc = 0.0_f32;
+                                let hrow = &cw_ctx[(s.candidate + head as usize) * ccols..];
+                                acc += dot_f32(&hrow[..h], hid) + hrow[h];
+                                for (col, &fv) in cand.features.iter().enumerate() {
+                                    if fv == 0.0 {
+                                        continue;
+                                    }
+                                    let crow = &cw_ctx[col * ccols..];
+                                    acc += fv * (dot_f32(&crow[..h], hid) + crow[h]);
+                                }
+                                if ent_ptr != usize::MAX {
+                                    let emb = &sc.e_all[ent_ptr * w..(ent_ptr + 1) * w];
+                                    for (c, &ev) in emb.iter().enumerate() {
+                                        let crow = &cw_ctx[(base_ent_row + c) * ccols..];
+                                        acc += ev * (dot_f32(&crow[..h], hid) + crow[h]);
+                                    }
+                                }
+                                sc_val += acc * ccfg.gain;
+                            }
+                            let adj = offsets.map_or(0.0_f64, |ws| {
+                                f64::from(gain)
+                                    * ws.iter()
+                                        .zip(&cand.features)
+                                        .map(|(&a, &bv)| f64::from(a) * f64::from(bv))
+                                        .sum::<f64>()
+                            });
+                            let lv = (f64::from(sc_val) + cand.bias + adj) / temperature;
+                            if lv
+                                > sc.beam_probs
+                                    .get(best)
+                                    .copied()
+                                    .unwrap_or(f64::NEG_INFINITY)
+                            {
+                                best = j;
+                            }
+                            sc.beam_probs.push(lv);
                         }
-                        let adj = offsets.map_or(0.0_f64, |ws| {
-                            f64::from(gain)
-                                * ws.iter()
-                                    .zip(&cand.features)
-                                    .map(|(&a, &bv)| f64::from(a) * f64::from(bv))
-                                    .sum::<f64>()
-                        });
-                        let lv = (f64::from(sc_val) + cand.bias + adj) / temperature;
-                        if lv > probs.get(best).copied().unwrap_or(f64::NEG_INFINITY) {
-                            best = j;
+                        let mx = sc.beam_probs[best];
+                        let mut sum = 0.0_f64;
+                        for x in &mut sc.beam_probs {
+                            *x = (*x - mx).exp();
+                            sum += *x;
                         }
-                        probs.push(lv);
-                    }
-                    let mx = probs[best];
-                    let mut sum = 0.0_f64;
-                    for x in &mut probs {
-                        *x = (*x - mx).exp();
-                        sum += *x;
-                    }
-                    ensure(sum.is_finite() && sum > 0.0, "nonfinite logits")?;
-                    for x in &mut probs {
-                        *x /= sum;
-                        ensure(*x > 0.0, "categorical probability underflow")?;
-                    }
-                    for (j, cand) in cs.iter().enumerate() {
-                        let mut tokens = Vec::with_capacity(node.tokens.len() + 1);
-                        tokens.extend_from_slice(&node.tokens);
-                        tokens.push(cand.token);
-                        let anchor_ids = inherit_anchors(
-                            &node.anchor_ids,
-                            anchors,
-                            depth,
-                            cand.token,
-                            j == best,
-                        );
-                        all_children.push(BeamChild {
-                            parent: local_i,
-                            cand_idx: j,
-                            tokens,
-                            log_prob: node.log_prob + probs[j].ln(),
-                            anchor_ids,
-                        });
+                        ensure(sum.is_finite() && sum > 0.0, "nonfinite logits")?;
+                        for x in &mut sc.beam_probs {
+                            *x /= sum;
+                            ensure(*x > 0.0, "categorical probability underflow")?;
+                        }
+                        for (j, cand) in cs.iter().enumerate() {
+                            let mut tokens = Vec::with_capacity(node.tokens.len() + 1);
+                            tokens.extend_from_slice(&node.tokens);
+                            tokens.push(cand.token);
+                            let anchor_ids = inherit_anchors(
+                                &node.anchor_ids,
+                                anchors,
+                                depth,
+                                cand.token,
+                                j == best,
+                            );
+                            all_children.push(BeamChild {
+                                parent: local_i,
+                                cand_idx: j,
+                                tokens,
+                                log_prob: node.log_prob + sc.beam_probs[j].ln(),
+                                anchor_ids,
+                            });
+                        }
                     }
                 }
             }
-        }
 
-        if all_children.is_empty() {
-            break;
-        }
-        let kept = select_beam_children(all_children, beam_width, &mut exhaustive);
-        let mut next_active = Vec::with_capacity(kept.len());
-        for child in kept {
-            let parent_node = &active[live_parents[child.parent]];
-            let key_idx = flat_offsets[child.parent] + child.cand_idx;
-            let chosen_key = &cand_keys[key_idx * h..(key_idx + 1) * h];
-            rec_in[..h].copy_from_slice(&parent_node.hidden);
-            rec_in[h..2 * h].copy_from_slice(chosen_key);
-            linear_row(&rec_in, l.recurrence, p, &mut rec_out, false);
-            for c in 0..h {
-                rec_out[c] = parent_node.hidden[c] + silu_f32(rec_out[c]);
+            if all_children.is_empty() {
+                break;
             }
-            ln_fwd_infer(&mut rec_out, ln_rec);
-            next_active.push(ActiveNode {
-                tokens: child.tokens,
-                hidden: rec_out.clone(),
-                log_prob: child.log_prob,
-                anchor_ids: child.anchor_ids,
-            });
+            let kept = select_beam_children(all_children, beam_width, &mut exhaustive);
+            let mut next_active = Vec::with_capacity(kept.len());
+            for child in kept {
+                let parent_node = &active[live_parents[child.parent]];
+                let key_idx = flat_offsets[child.parent] + child.cand_idx;
+                let chosen_key = &sc.beam_cand_keys[key_idx * h..(key_idx + 1) * h];
+                sc.beam_rec_in[..h].copy_from_slice(&parent_node.hidden);
+                sc.beam_rec_in[h..2 * h].copy_from_slice(chosen_key);
+                linear_row(
+                    &sc.beam_rec_in,
+                    l.recurrence,
+                    p,
+                    &mut sc.beam_rec_out,
+                    false,
+                );
+                for c in 0..h {
+                    sc.beam_rec_out[c] = parent_node.hidden[c] + silu_f32(sc.beam_rec_out[c]);
+                }
+                ln_fwd_infer(&mut sc.beam_rec_out, ln_rec);
+                next_active.push(ActiveNode {
+                    tokens: child.tokens,
+                    hidden: sc.beam_rec_out.clone(),
+                    log_prob: child.log_prob,
+                    anchor_ids: child.anchor_ids,
+                });
+            }
+            active = next_active;
         }
-        active = next_active;
-    }
 
-    finalize_beam(value, completed, exhaustive)
+        finalize_beam(value, completed, exhaustive)
+    })
 }
 
 #[cfg(test)]

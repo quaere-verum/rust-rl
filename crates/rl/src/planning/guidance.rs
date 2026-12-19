@@ -3,8 +3,9 @@ mod search;
 use crate::models::predictive::PlanningReturns;
 use crate::{Result, core::ensure};
 pub use search::{
-    Backup, RootSelection, SearchOptions, SearchStrategy, StrategicSearchOptions, TreeSelection,
-    ValueCutoff, search_with_options, search_with_strategy,
+    Backup, PomcpTree, RootSelection, SearchOptions, SearchStrategy, StrategicSearchOptions,
+    TreeSelection, ValueCutoff, search_with_options, search_with_strategy,
+    search_with_strategy_and_tree,
 };
 
 pub trait PolicyGuide<C, A> {
