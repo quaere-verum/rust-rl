@@ -2,7 +2,7 @@
 use super::{RolloutDecision, RolloutStep};
 use crate::Result;
 use std::num::{NonZeroU16, NonZeroU32};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub enum TreeSelection {
@@ -58,6 +58,13 @@ pub(crate) struct Controls<'a, C, A> {
     pub rollout_prior: Option<Prior<'a, C, A>>,
     pub max_duration: Option<Duration>,
     pub max_value_evals: Option<NonZeroU32>,
+    /// Opt-in equivalence-preserving memoization of repeated deterministic root
+    /// action evaluations when `tree_layers == Some(1)` and no stochastic rollout
+    /// prior is configured. Never enable for stochastic dynamics or hidden particles.
+    pub deterministic_root_memo: bool,
+    /// Optional strict end-to-end deadline checked before every simulation and
+    /// every transition step inside trajectories, discarding incomplete work.
+    pub strict_deadline: Option<Instant>,
 }
 impl<C, A> Default for Controls<'_, C, A> {
     fn default() -> Self {
@@ -73,6 +80,8 @@ impl<C, A> Default for Controls<'_, C, A> {
             rollout_prior: None,
             max_duration: None,
             max_value_evals: None,
+            deterministic_root_memo: false,
+            strict_deadline: None,
         }
     }
 }

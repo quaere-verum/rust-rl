@@ -6,6 +6,7 @@
 pub mod contingent;
 mod contracts;
 pub mod execution;
+pub mod fast;
 pub mod finite;
 pub mod guidance;
 pub mod policy_evaluation;
@@ -16,4 +17,12 @@ pub mod targets;
 pub use contracts::{
     ActionEstimate, Deliberation, PlanDecision, PlanStatus, PlanningBudget, PlanningRequest,
     PlanningWork,
+};
+pub use fast::{
+    BatchedPolicyEvaluator, BatchedValueCutoff, BatchedValueEvaluator, CandidateRecord,
+    ContinuationSemantics, DecisionRecord, DecisionTimer, DeterministicCacheBind,
+    DeterministicCacheEntry, DeterministicCacheKey, DeterministicCacheScope,
+    DeterministicEvalCache, FastEvalConfig, ModelRolloutPolicy, PostStepKeyFn,
+    SequentialValueBatch, StopReason, UpperBoundFn, decision_record_from_pomcp,
+    evaluate_batched_lanes, evaluate_deterministic_once,
 };

@@ -419,15 +419,72 @@ pub(crate) fn search_impl_with_tree<G: PredictiveModel>(
     let tree_layers = controls.tree_layers.unwrap_or(config.max_depth).get();
     let mut path = Vec::new();
     let start_time = controls.max_duration.map(|_| Instant::now());
+    let memo_flat_root =
+        controls.deterministic_root_memo && tree_layers == 1 && controls.rollout_prior.is_none();
+    let mut root_memo: Vec<Option<(f64, bool)>> = if memo_flat_root {
+        vec![None; feasible.len()]
+    } else {
+        Vec::new()
+    };
     // A rejected model call leaves the supplied stream untouched.
     let mut candidate_rng = rng.clone();
     'simulation: for _ in 0..trajectories.get() {
+        if controls
+            .strict_deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            result.status = PlanStatus::Exhausted;
+            break;
+        }
         if result.work.simulations > 0
             && let (Some(start), Some(limit)) = (start_time, controls.max_duration)
             && start.elapsed() >= limit
         {
             result.status = PlanStatus::Exhausted;
             break;
+        }
+        // Equivalence-preserving flat-root deterministic memoization: if the root
+        // selection policy picks an edge whose exact deterministic return is already
+        // known for this root, replay the identical backup without re-running rollout.
+        if memo_flat_root {
+            let root_choice = halving.as_ref().map_or_else(
+                || tree[0].select(controls.selection, config.exploration),
+                |h| Some(h.select()),
+            );
+            if let Some(choice) = root_choice
+                && let Some((cached_val, cached_trunc)) = root_memo[choice]
+            {
+                let node = &mut tree[0];
+                node.visits += 1;
+                let edge = &mut node.edges[choice];
+                edge.visits += 1;
+                match controls.strategy.backup {
+                    Backup::MonteCarloMean => {
+                        edge.value = running_mean(edge.value, cached_val, edge.visits);
+                    }
+                    Backup::Bellman => {
+                        edge.value = edge.bellman.get_or_insert_default().update(
+                            edge.visits,
+                            cached_val,
+                            None,
+                            |_| None,
+                        );
+                        if !edge.value.is_finite() {
+                            return Ok(result.failed("POMCP Bellman return overflow"));
+                        }
+                        node.bellman_value = node.best().map(|best| node.edges[best].value);
+                    }
+                }
+                result.work.simulations += 1;
+                result.work.cache_hits += 1;
+                if cached_trunc {
+                    result.truncated_rollouts += 1;
+                }
+                if let Some(halving) = &mut halving {
+                    halving.complete(&tree[0]);
+                }
+                continue;
+            }
         }
         if result.work.transitions == transitions.get() {
             result.status = PlanStatus::Exhausted;
@@ -441,8 +498,16 @@ pub(crate) fn search_impl_with_tree<G: PredictiveModel>(
         let mut node = Some(0);
         let mut rollout_index = 0;
         let mut value = 0.;
+        let mut traj_truncated = false;
         path.clear();
         for depth in 0..config.max_depth.get() {
+            if controls
+                .strict_deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                result.status = PlanStatus::Exhausted;
+                break 'simulation;
+            }
             if controls.require_terminal && result.work.transitions == transitions.get() {
                 result.status = PlanStatus::Exhausted;
                 break 'simulation;
@@ -563,6 +628,7 @@ pub(crate) fn search_impl_with_tree<G: PredictiveModel>(
                     return Ok(result.failed("POMCP trajectory violated its termination bound"));
                 }
                 result.truncated_rollouts += 1;
+                traj_truncated = true;
             }
             context = after;
             node = None;
@@ -643,6 +709,12 @@ pub(crate) fn search_impl_with_tree<G: PredictiveModel>(
                     }
                 }
             }
+        }
+        if memo_flat_root
+            && let Some(first_step) = path.first()
+            && let Some((0, choice)) = first_step.edge
+        {
+            root_memo[choice] = Some((value, traj_truncated));
         }
         result.work.simulations += 1;
         if let Some(halving) = &mut halving {

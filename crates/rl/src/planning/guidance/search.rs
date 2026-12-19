@@ -10,7 +10,7 @@ use crate::{
 pub use pomcp::{Backup, PomcpTree, RootSelection, SearchStrategy, TreeSelection};
 use rand_chacha::ChaCha8Rng;
 use std::num::{NonZeroU16, NonZeroU32};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// An explicit computation cutoff before the declared semantic horizon.
 pub struct ValueCutoff<'a, C> {
@@ -37,6 +37,14 @@ pub struct SearchOptions<'a, C, A> {
     pub max_duration: Option<Duration>,
     /// Optional cap on leaf `ValueGuide` evaluations at `ValueCutoff`.
     pub max_value_evals: Option<NonZeroU32>,
+    /// Opt-in equivalence-preserving memoization of repeated deterministic root
+    /// action evaluations when `tree_layers == Some(1)` and continuation is strictly
+    /// deterministic. Never enable for stochastic dynamics, stochastic rollouts, or
+    /// imperfect-information particle sampling.
+    pub deterministic_root_memo: bool,
+    /// Optional strict end-to-end deadline checked before every simulation and every
+    /// simulated transition step inside trajectories, cleanly discarding incomplete work.
+    pub strict_deadline: Option<Instant>,
 }
 impl<'a, C, A> SearchOptions<'a, C, A> {
     pub fn new(returns: PlanningReturns) -> Self {
@@ -50,6 +58,8 @@ impl<'a, C, A> SearchOptions<'a, C, A> {
             tree_layers: None,
             max_duration: None,
             max_value_evals: None,
+            deterministic_root_memo: false,
+            strict_deadline: None,
         }
     }
 
@@ -142,6 +152,10 @@ pub fn search_with_strategy_and_tree<G: PredictiveModel>(
             .is_none_or(|v| v.depth < config.max_depth),
         "value cutoff must precede the semantic horizon",
     )?;
+    ensure(
+        !options.deterministic_root_memo || options.tree_layers == Some(NonZeroU16::MIN),
+        "deterministic_root_memo requires flat root search (tree_layers == Some(1))",
+    )?;
     let mut prior = |context: &G::Context, actions: &[G::Action]| {
         options
             .policy
@@ -195,6 +209,8 @@ pub fn search_with_strategy_and_tree<G: PredictiveModel>(
         tree_layers: options.tree_layers,
         max_duration: options.max_duration,
         max_value_evals: options.max_value_evals,
+        deterministic_root_memo: options.deterministic_root_memo,
+        strict_deadline: options.strict_deadline,
         ..Default::default()
     };
     if puct {
