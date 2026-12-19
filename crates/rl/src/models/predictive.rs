@@ -94,6 +94,13 @@ pub trait PlanningModel {
     /// Append the legal complete actions for this public context in stable order.
     fn actions(&self, context: &Self::Context, actions: &mut Vec<Self::Action>);
 
+    /// Optional fast terminal predicate for value-cutoff leaves. Returning `Some(false)`
+    /// guarantees that `context` has valid non-empty legal support and avoids calling
+    /// `actions()` solely to check termination when evaluating a `ValueGuide`.
+    fn is_terminal(&self, _context: &Self::Context) -> Option<bool> {
+        None
+    }
+
     /// Declare the reward objective and the discount used within decisions.
     fn planning_returns(&self) -> PlanningReturns;
 }

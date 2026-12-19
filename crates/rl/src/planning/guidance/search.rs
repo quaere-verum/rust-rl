@@ -169,11 +169,17 @@ pub fn search_with_strategy_and_tree<G: PredictiveModel>(
         Ok(RolloutDecision::Act(actions[best].clone()))
     };
     let mut leaf = |context: &G::Context, remaining| {
-        let mut actions = Vec::new();
-        model.actions(context, &mut actions);
-        validate_support(&actions)?;
-        if actions.is_empty() {
-            return Ok(0.);
+        match model.is_terminal(context) {
+            Some(true) => return Ok(0.),
+            Some(false) => {}
+            None => {
+                let mut actions = Vec::new();
+                model.actions(context, &mut actions);
+                validate_support(&actions)?;
+                if actions.is_empty() {
+                    return Ok(0.);
+                }
+            }
         }
         options
             .value

@@ -2415,6 +2415,34 @@ impl Model {
             .collect::<Vec<_>>();
         self.update(self.differentiate(&rows, rows.len(), optim)?, optim)
     }
+    /// Weighted supervised policy distillation (e.g. search visit-count or
+    /// advantage-weighted targets). Weights are normalized to average `1.0`
+    /// so `optim.lr` remains scale-consistent with [`Model::bc`].
+    pub fn distill(&mut self, examples: &[Trace], weights: &[f64], optim: Optim) -> Result<Stats> {
+        ensure(
+            !examples.is_empty() && examples.len() == weights.len(),
+            "distill requires equal non-empty examples and weights",
+        )?;
+        let sum: f64 = weights.iter().copied().sum();
+        ensure(
+            sum.is_finite() && sum > 0. && weights.iter().all(|&w| w.is_finite() && w >= 0.),
+            "distill weights must be finite, non-negative, and sum > 0",
+        )?;
+        let scale = examples.len() as f64 / sum;
+        let rows = examples
+            .iter()
+            .zip(weights)
+            .filter(|(_, w)| **w > 0.)
+            .map(|(t, &w)| Row {
+                behavior: t,
+                target: None,
+                score: None,
+                weight: w * scale,
+                task: 0,
+            })
+            .collect::<Vec<_>>();
+        self.update(self.differentiate(&rows, examples.len(), optim)?, optim)
+    }
     /// Sum over decisions in each lane, average over the supplied fixed
     /// number of episodes or fragments. A fragment bootstraps at its last step.
     pub fn ppo_gradient(
