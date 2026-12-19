@@ -108,6 +108,27 @@ pub struct Target {
     pub reward: f64,
 }
 
+/// Complete legal token path scored during single-encode beam search.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ScoredPath {
+    pub tokens: Vec<Token>,
+    /// Joint log-probability under the temperature-scaled conditional laws.
+    pub log_prob: f64,
+}
+
+/// Single-encode critic evaluation and bounded beam + anchor path proposals.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BeamOutput {
+    /// Unnormalized critic value prediction for the requested PopArt task.
+    pub value: f64,
+    /// Distinct complete legal paths sorted by descending `log_prob`, then ascending `tokens`.
+    pub paths: Vec<ScoredPath>,
+    /// Sum of `exp(log_prob)` across `paths` (equals `1.0` within float precision when `exhaustive`).
+    pub covered_mass: f64,
+    /// True when zero legal branches were pruned at any depth.
+    pub exhaustive: bool,
+}
+
 #[cfg(feature = "neural")]
 mod learn;
 #[cfg(feature = "neural")]

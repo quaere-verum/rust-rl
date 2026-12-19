@@ -2120,6 +2120,428 @@ pub(super) fn forward_infer(
     })
 }
 
+/// Encode one state on `SCRATCH` and return its unnormalized PopArt value for `task`.
+/// Leaves `sc.slots[0..n_e]`, `sc.e_all[0..n_e * w]`, and `sc.cur_hidden[0..h]` populated.
+fn encode_single_infer(
+    sc: &mut Scratch,
+    model: &Model,
+    l: &Layout,
+    rel: &RelationalLayout,
+    st: &State,
+    task: usize,
+) -> Result<f64> {
+    let s = &model.schema;
+    let p = &model.params;
+    let w = model.network.width;
+    let h = model.network.head;
+    let kinds = s.kinds;
+    let pool_by_kind = model.network.pool_by_kind;
+    let cw = model.network.critic_width.unwrap_or(h);
+    let fusion_in_dim = l.fusion.rows - 1;
+    let n_tasks = l.critic.cols;
+
+    st.validate(s)?;
+    sc.slots.clear();
+    sc.e_orig.clear();
+    fill_sorted_slots(st, 0, &mut sc.slots, &mut sc.e_orig);
+    let n_e = sc.slots.len();
+    sc.e_all.resize(n_e * w, 0.0);
+    sc.cur_hidden.resize(h, 0.0);
+    sc.g0.resize(w, 0.0);
+    sc.film_t0.resize(w, 0.0);
+    sc.film_t1.resize(w, 0.0);
+    sc.fusion_in.resize(fusion_in_dim, 0.0);
+    sc.vh0.resize(cw, 0.0);
+    sc.dtmp.resize((2 * w).max(cw).max(2 * h), 0.0);
+    sc.dtmp2.resize((2 * w).max(cw).max(2 * h), 0.0);
+    sc.kind_counts.resize(kinds, 0);
+
+    let inputs_w = mat_slice(p, l.inputs);
+    let inputs_b = &inputs_w[(s.entity + kinds) * w..];
+    let ln_g = mat_slice(p, rel.ln_g);
+    let ln_e = mat_slice(p, rel.ln_e);
+    let ln_out = mat_slice(p, rel.ln_out);
+    let ln_ctx = mat_slice(p, rel.ln_ctx);
+    let critic_w = mat_slice(p, l.critic);
+
+    if s.global == 0 {
+        sc.g0.copy_from_slice(&mat_slice(p, l.global)[..w]);
+    } else {
+        linear_row(&st.global, l.global, p, &mut sc.g0, true);
+    }
+    ln_fwd_infer(&mut sc.g0, ln_g);
+    for v in &mut sc.g0 {
+        *v = silu_f32(*v);
+    }
+    sc.fusion_in.fill(0.0);
+    sc.fusion_in[..w].copy_from_slice(&sc.g0);
+    ln_fwd_infer(&mut sc.fusion_in[..w], ln_out);
+    sc.fusion_in[w..2 * w].copy_from_slice(&sc.g0);
+
+    sc.kind_counts.fill(0);
+    if n_e > 0 {
+        linear_row(&sc.g0, rel.film, p, &mut sc.dtmp[..2 * w], false);
+        for c in 0..w {
+            sc.film_t0[c] = 0.5 * sc.dtmp[c].tanh() + 1.0;
+            sc.film_t1[c] = 0.5 * sc.dtmp[w + c].tanh();
+        }
+        for ei in 0..n_e {
+            let ent = &st.entities[sc.e_orig[ei]];
+            let kind = ent.kind;
+            sc.kind_counts[kind] += 1;
+            let eb = &mut sc.e_all[ei * w..(ei + 1) * w];
+            eb.copy_from_slice(inputs_b);
+            let krow = &inputs_w[(s.entity + kind) * w..(s.entity + kind + 1) * w];
+            for (ov, &kv) in eb.iter_mut().zip(krow) {
+                *ov += kv;
+            }
+            for (col, &fv) in ent.features.iter().enumerate() {
+                if fv == 0.0 {
+                    continue;
+                }
+                let wrow = &inputs_w[col * w..(col + 1) * w];
+                for (ov, &wv) in eb.iter_mut().zip(wrow) {
+                    *ov += fv * wv;
+                }
+            }
+            ln_fwd_infer(eb, ln_e);
+            for c in 0..w {
+                eb[c] = eb[c] * sc.film_t0[c] + sc.film_t1[c];
+            }
+            ln_fwd_infer(eb, ln_out);
+            let ps = if pool_by_kind {
+                &mut sc.fusion_in[2 * w + kind * w..2 * w + (kind + 1) * w]
+            } else {
+                &mut sc.fusion_in[2 * w..3 * w]
+            };
+            for (pv, &ev) in ps.iter_mut().zip(eb.iter()) {
+                *pv += ev;
+            }
+        }
+        if pool_by_kind {
+            for (k, &cnt) in sc.kind_counts.iter().enumerate() {
+                if cnt > 1 {
+                    let inv_c = 1.0 / cnt as f32;
+                    for pv in &mut sc.fusion_in[2 * w + k * w..2 * w + (k + 1) * w] {
+                        *pv *= inv_c;
+                    }
+                }
+            }
+        } else {
+            let inv_c = 1.0 / n_e as f32;
+            for pv in &mut sc.fusion_in[2 * w..3 * w] {
+                *pv *= inv_c;
+            }
+        }
+    }
+    let cnt_off = if pool_by_kind {
+        2 * w + kinds * w
+    } else {
+        3 * w
+    };
+    for (k, &cnt) in sc.kind_counts.iter().enumerate() {
+        if cnt > 0 {
+            sc.fusion_in[cnt_off + k] = (cnt as f32).ln_1p();
+        }
+    }
+    let hid = &mut sc.cur_hidden[..h];
+    linear_row(&sc.fusion_in, l.fusion, p, hid, false);
+    ln_fwd_infer(hid, ln_ctx);
+    for v in hid.iter_mut() {
+        *v = silu_f32(*v);
+    }
+    linear_row(hid, rel.critic_hidden, p, &mut sc.vh0, false);
+    for v in &mut sc.vh0 {
+        *v = silu_f32(*v);
+    }
+    for &(ln_m, lin_m) in &rel.critic_extra {
+        sc.dtmp[..cw].copy_from_slice(&sc.vh0);
+        ln_fwd_infer(&mut sc.dtmp[..cw], mat_slice(p, ln_m));
+        for v in &mut sc.dtmp[..cw] {
+            *v = silu_f32(*v);
+        }
+        linear_row(&sc.dtmp[..cw], lin_m, p, &mut sc.dtmp2[..cw], false);
+        for c in 0..cw {
+            sc.vh0[c] += sc.dtmp2[c];
+        }
+    }
+    let tk = if n_tasks > 1 {
+        task.min(n_tasks - 1)
+    } else {
+        0
+    };
+    let mut val = critic_w[cw * n_tasks + tk];
+    for (c, &vv) in sc.vh0.iter().enumerate() {
+        val += vv * critic_w[c * n_tasks + tk];
+    }
+    let unnorm = model.unnorm_value(task, f64::from(val));
+    ensure(unnorm.is_finite(), "nonfinite value")?;
+    Ok(unnorm)
+}
+
+pub(super) fn value_infer(
+    model: &Model,
+    l: &Layout,
+    rel: &RelationalLayout,
+    st: &State,
+    task: usize,
+) -> Result<f64> {
+    SCRATCH.with(|cell| {
+        let sc = &mut *cell.borrow_mut();
+        encode_single_infer(sc, model, l, rel, st, task)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn beam_infer(
+    model: &Model,
+    l: &Layout,
+    rel: &RelationalLayout,
+    st: &State,
+    provider: &dyn Provider,
+    beam_width: usize,
+    anchors: &[Vec<Token>],
+    temperature: f64,
+    task: usize,
+) -> Result<BeamOutput> {
+    use super::beam::{BeamChild, finalize_beam, inherit_anchors, select_beam_children};
+
+    let s = &model.schema;
+    let p = &model.params;
+    let w = model.network.width;
+    let h = model.network.head;
+    let (priors, gain) = model.prior_heads();
+    let inv_sqrt_h = 1.0 / (h as f32).sqrt();
+
+    let (value, e_all, slots, init_hidden) = SCRATCH.with(|cell| -> Result<_> {
+        let sc = &mut *cell.borrow_mut();
+        let v = encode_single_infer(sc, model, l, rel, st, task)?;
+        Ok((
+            v,
+            sc.e_all.clone(),
+            sc.slots.clone(),
+            sc.cur_hidden[..h].to_vec(),
+        ))
+    })?;
+
+    let keys_w = mat_slice(p, l.keys);
+    let keys_b = &keys_w[(l.keys.rows - 1) * h..];
+    let ln_k = mat_slice(p, rel.ln_k);
+    let ln_q = mat_slice(p, rel.ln_q);
+    let ln_rec = mat_slice(p, rel.ln_rec);
+    let query_w = mat_slice(p, l.query);
+    let base_ent_row = s.candidate + s.heads;
+
+    struct ActiveNode {
+        tokens: Vec<Token>,
+        hidden: Vec<f32>,
+        log_prob: f64,
+        anchor_ids: Vec<usize>,
+    }
+
+    let mut active = vec![ActiveNode {
+        tokens: Vec::new(),
+        hidden: init_hidden,
+        log_prob: 0.0,
+        anchor_ids: (0..anchors.len()).collect(),
+    }];
+    let mut completed = Vec::new();
+    let mut exhaustive = true;
+    let mut q_buf = vec![0.0_f32; h];
+    let mut key_buf = vec![0.0_f32; h];
+    let mut rec_in = vec![0.0_f32; 2 * h];
+    let mut rec_out = vec![0.0_f32; h];
+    let mut cand_keys: Vec<f32> = Vec::new();
+
+    for depth in 0..=s.max_len {
+        if active.is_empty() {
+            break;
+        }
+        cand_keys.clear();
+        let mut live_parents: Vec<usize> = Vec::new();
+        let mut flat_offsets: Vec<usize> = Vec::new();
+        let mut all_children: Vec<BeamChild> = Vec::new();
+
+        for (p_idx, node) in active.iter().enumerate() {
+            match provider.next(&node.tokens)? {
+                Support::Complete => {
+                    ensure(depth > 0, "empty completed action")?;
+                    completed.push(ScoredPath {
+                        tokens: node.tokens.clone(),
+                        log_prob: node.log_prob,
+                    });
+                }
+                Support::Terminal => {
+                    return Err(Error::Action("terminal provider in beam_search".into()));
+                }
+                Support::More(mut cs) => {
+                    ensure(depth < s.max_len, "action exceeded schema bound")?;
+                    check_support_sorted(s, &slots, &cs)?;
+                    cs.sort_unstable_by_key(|c| c.token);
+                    ensure(
+                        cs.windows(2).all(|pr| pr[0].token < pr[1].token),
+                        "duplicate candidate binding",
+                    )?;
+                    let local_i = live_parents.len();
+                    live_parents.push(p_idx);
+                    flat_offsets.push(cand_keys.len() / h);
+
+                    let head = cs[0].token.head;
+                    let hid = &node.hidden;
+                    let qrow = &query_w[head as usize * h..(head as usize + 1) * h];
+                    for c in 0..h {
+                        q_buf[c] = hid[c] + qrow[c];
+                    }
+                    ln_fwd_infer(&mut q_buf, ln_q);
+                    let prior_idx = priors.binary_search(&head).ok();
+                    if let Some(pr) = prior_idx {
+                        let gs = &p[l.residual_heads.start + pr * h
+                            ..l.residual_heads.start + (pr + 1) * h];
+                        for c in 0..h {
+                            q_buf[c] *= gs[c] * gain;
+                        }
+                    }
+                    let offsets = prior_idx.map(|pr| {
+                        let st_off = l.offsets.start + pr * l.offsets.cols;
+                        &p[st_off..st_off + l.offsets.cols]
+                    });
+                    let head_wrow = &keys_w
+                        [(s.candidate + head as usize) * h..(s.candidate + head as usize + 1) * h];
+
+                    let n = cs.len();
+                    let mut probs = Vec::with_capacity(n);
+                    let mut best = 0usize;
+                    for (j, cand) in cs.iter().enumerate() {
+                        key_buf.copy_from_slice(keys_b);
+                        for (ov, &hv) in key_buf.iter_mut().zip(head_wrow) {
+                            *ov += hv;
+                        }
+                        for (col, &fv) in cand.features.iter().enumerate() {
+                            if fv == 0.0 {
+                                continue;
+                            }
+                            let wrow = &keys_w[col * h..(col + 1) * h];
+                            for (ov, &wv) in key_buf.iter_mut().zip(wrow) {
+                                *ov += fv * wv;
+                            }
+                        }
+                        let mut ent_ptr = usize::MAX;
+                        if let Value::Entity(k) = cand.token.value {
+                            let ptr = lookup_entity(&slots, k)?;
+                            ent_ptr = ptr;
+                            let emb = &e_all[ptr * w..(ptr + 1) * w];
+                            for (c, &ev) in emb.iter().enumerate() {
+                                let wrow =
+                                    &keys_w[(base_ent_row + c) * h..(base_ent_row + c + 1) * h];
+                                for (ov, &wv) in key_buf.iter_mut().zip(wrow) {
+                                    *ov += ev * wv;
+                                }
+                            }
+                        }
+                        ln_fwd_infer(&mut key_buf, ln_k);
+                        cand_keys.extend_from_slice(&key_buf);
+
+                        let mut sc_val = dot_f32(&q_buf, &key_buf) * inv_sqrt_h;
+                        if let Some(ref ccfg) = model.context
+                            && ccfg.heads.binary_search(&head).is_ok()
+                        {
+                            let cw_ctx = mat_slice(p, l.context);
+                            let ccols = h + 1;
+                            let mut acc = 0.0_f32;
+                            let hrow = &cw_ctx[(s.candidate + head as usize) * ccols..];
+                            acc += dot_f32(&hrow[..h], hid) + hrow[h];
+                            for (col, &fv) in cand.features.iter().enumerate() {
+                                if fv == 0.0 {
+                                    continue;
+                                }
+                                let crow = &cw_ctx[col * ccols..];
+                                acc += fv * (dot_f32(&crow[..h], hid) + crow[h]);
+                            }
+                            if ent_ptr != usize::MAX {
+                                let emb = &e_all[ent_ptr * w..(ent_ptr + 1) * w];
+                                for (c, &ev) in emb.iter().enumerate() {
+                                    let crow = &cw_ctx[(base_ent_row + c) * ccols..];
+                                    acc += ev * (dot_f32(&crow[..h], hid) + crow[h]);
+                                }
+                            }
+                            sc_val += acc * ccfg.gain;
+                        }
+                        let adj = offsets.map_or(0.0_f64, |ws| {
+                            f64::from(gain)
+                                * ws.iter()
+                                    .zip(&cand.features)
+                                    .map(|(&a, &bv)| f64::from(a) * f64::from(bv))
+                                    .sum::<f64>()
+                        });
+                        let lv = (f64::from(sc_val) + cand.bias + adj) / temperature;
+                        if lv > probs.get(best).copied().unwrap_or(f64::NEG_INFINITY) {
+                            best = j;
+                        }
+                        probs.push(lv);
+                    }
+                    let mx = probs[best];
+                    let mut sum = 0.0_f64;
+                    for x in &mut probs {
+                        *x = (*x - mx).exp();
+                        sum += *x;
+                    }
+                    ensure(sum.is_finite() && sum > 0.0, "nonfinite logits")?;
+                    for x in &mut probs {
+                        *x /= sum;
+                        ensure(*x > 0.0, "categorical probability underflow")?;
+                    }
+                    for (j, cand) in cs.iter().enumerate() {
+                        let mut tokens = Vec::with_capacity(node.tokens.len() + 1);
+                        tokens.extend_from_slice(&node.tokens);
+                        tokens.push(cand.token);
+                        let anchor_ids = inherit_anchors(
+                            &node.anchor_ids,
+                            anchors,
+                            depth,
+                            cand.token,
+                            j == best,
+                        );
+                        all_children.push(BeamChild {
+                            parent: local_i,
+                            cand_idx: j,
+                            tokens,
+                            log_prob: node.log_prob + probs[j].ln(),
+                            anchor_ids,
+                        });
+                    }
+                }
+            }
+        }
+
+        if all_children.is_empty() {
+            break;
+        }
+        let kept = select_beam_children(all_children, beam_width, &mut exhaustive);
+        let mut next_active = Vec::with_capacity(kept.len());
+        for child in kept {
+            let parent_node = &active[live_parents[child.parent]];
+            let key_idx = flat_offsets[child.parent] + child.cand_idx;
+            let chosen_key = &cand_keys[key_idx * h..(key_idx + 1) * h];
+            rec_in[..h].copy_from_slice(&parent_node.hidden);
+            rec_in[h..2 * h].copy_from_slice(chosen_key);
+            linear_row(&rec_in, l.recurrence, p, &mut rec_out, false);
+            for c in 0..h {
+                rec_out[c] = parent_node.hidden[c] + silu_f32(rec_out[c]);
+            }
+            ln_fwd_infer(&mut rec_out, ln_rec);
+            next_active.push(ActiveNode {
+                tokens: child.tokens,
+                hidden: rec_out.clone(),
+                log_prob: child.log_prob,
+                anchor_ids: child.anchor_ids,
+            });
+        }
+        active = next_active;
+    }
+
+    finalize_beam(value, completed, exhaustive)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

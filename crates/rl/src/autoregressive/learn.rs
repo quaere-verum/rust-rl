@@ -1,4 +1,5 @@
 use super::*;
+mod beam;
 mod evidence;
 mod fast_rel;
 mod multitask;
@@ -1033,6 +1034,11 @@ impl Model {
             layout.counts.total == self.params.len(),
             "network parameter mismatch",
         )?;
+        if let Some(rel) = &layout.relational
+            && self.uses_fast_rel(&layout)
+        {
+            return fast_rel::value_infer(self, &layout, rel, state, task);
+        }
         let enc = self.encode(
             &[state],
             &layout,
